@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import logging
+from collections import deque
 from dataclasses import dataclass
 
 import requests
@@ -15,6 +16,9 @@ from vendor.mini_miio import AsyncMiIO
 
 LOG = logging.getLogger(__name__)
 REGIONS = {"cn", "de", "i2", "ru", "sg", "tw", "us"}
+POLL_BATCH_WINDOW = 0.1
+CLOUD_PROPERTY_LIMIT = 100
+LAN_PROPERTY_LIMIT = 12
 
 
 @dataclass(frozen=True)
@@ -56,6 +60,76 @@ def results_by_property(rows, properties, *, write=False):
     return result
 
 
+def property_key(row):
+    return row["did"], row["siid"], row["piid"]
+
+
+class PropertyPoller:
+    def __init__(self, fetch, limit):
+        self.fetch = fetch
+        self.limit = limit
+        self.polls = deque()
+        self.task = None
+        self.closed = False
+
+    async def read(self, params):
+        if self.closed:
+            raise DeviceError("设备轮询已关闭")
+        future = asyncio.get_running_loop().create_future()
+        self.polls.append(({property_key(item): item for item in params}, future))
+        if self.task is None or self.task.done():
+            self.task = asyncio.create_task(self._flush())
+        return await future
+
+    async def _flush(self):
+        await asyncio.sleep(POLL_BATCH_WINDOW)
+        while self.polls:
+            batch = []
+            params = {}
+            while self.polls:
+                keys, future = self.polls[0]
+                if future.done():
+                    self.polls.popleft()
+                    continue
+                if batch and len(params.keys() | keys.keys()) > self.limit:
+                    break
+                self.polls.popleft()
+                params.update(keys)
+                batch.append((keys, future))
+            if not batch:
+                break
+            try:
+                rows = await self.fetch(list(params.values()))
+                if not isinstance(rows, list):
+                    raise DeviceError("MIoT 返回格式无效")
+                by_key = {
+                    property_key(row): row for row in rows
+                    if isinstance(row, dict) and isinstance(row.get("did"), str)
+                    and type(row.get("siid")) is int and type(row.get("piid")) is int
+                }
+            except asyncio.CancelledError:
+                for _, future in batch:
+                    future.cancel()
+                raise
+            except Exception as error:
+                for _, future in batch:
+                    if not future.done():
+                        future.set_exception(error)
+            else:
+                for keys, future in batch:
+                    if not future.done():
+                        future.set_result([by_key[key] for key in keys if key in by_key])
+
+    async def close(self):
+        self.closed = True
+        if self.task is not None:
+            self.task.cancel()
+            await asyncio.gather(self.task, return_exceptions=True)
+        while self.polls:
+            _, future = self.polls.popleft()
+            future.cancel()
+
+
 class MockDevice:
     def __init__(self, values):
         self.values = values.copy()
@@ -74,6 +148,7 @@ class LanDevice:
         int(token, 16)
         self.client = AsyncMiIO(host, token, timeout=1.5)
         self.did = did
+        self.poller = None
 
     def _request(self, prop):
         return prop.request(self.did or f"prop.{prop.siid}.{prop.piid}")
@@ -84,9 +159,25 @@ class LanDevice:
             raise DeviceError("局域网设备未返回 MIoT 结果，请检查 IP、token 和型号")
         return response["result"]
 
+    async def _get(self, payload):
+        return await self._call("get_properties", payload)
+
+    def make_poller(self):
+        return PropertyPoller(self._get, LAN_PROPERTY_LIMIT)
+
     async def read(self, properties):
-        payload = [self._request(prop) for prop in properties]
-        return results_by_property(await self._call("get_properties", payload), properties)
+        return results_by_property(await self._get([self._request(prop) for prop in properties]), properties)
+
+    async def poll(self, properties):
+        properties = tuple(properties)
+        try:
+            rows = await self.poller.read(self._request(prop) for prop in properties)
+        except DeviceError:
+            rows = []
+        if len(rows) != len(properties):
+            # Older gateways can reject batches or omit device identifiers.
+            return await self.read(properties)
+        return results_by_property(rows, properties)
 
     async def write(self, changes):
         payload = [{**self._request(prop), "value": value} for prop, value in changes.items()]
@@ -107,6 +198,10 @@ class Cloud:
         self.reads_allowed = asyncio.Event()
         self.reads_allowed.set()
         self.priority_requests = 0
+        self.session = None
+        self.default_cookies = None
+        self.poller = PropertyPoller(self._get, CLOUD_PROPERTY_LIMIT)
+        self.closed = False
 
     def _credentials(self):
         try:
@@ -143,24 +238,29 @@ class Cloud:
             url, "POST", signed_nonce, nonce,
             {"data": json.dumps(data, ensure_ascii=False, separators=(",", ":"))}, security,
         )
-        with miutils.get_session() as session:
-            if isinstance(client_id, str) and client_id:
-                session.cookies.set("deviceId", client_id)
-            session.cookies.update({
-                "userId": uid, "serviceToken": token, "yetAnotherServiceToken": token,
-                "locale": "zh_CN", "channel": "MI_APP_STORE",
-            })
-            try:
-                response = session.post(
-                    url, data=form, timeout=(4, 8), allow_redirects=False,
-                    headers={
-                        "x-xiaomi-protocal-flag-cli": "PROTOCAL-HTTP2",
-                        "Accept-Encoding": "identity",
-                        "MIOT-ENCRYPT-ALGORITHM": "ENCRYPT-RC4",
-                    },
-                )
-            except requests.RequestException:
-                raise DeviceError("米家云连接失败或超时") from None
+        if self.session is None:
+            self.session = miutils.get_session()
+            self.default_cookies = self.session.cookies.copy()
+        # Keep the connection pool, but rebuild cookies from the latest credentials.
+        self.session.cookies = self.default_cookies.copy()
+        cookies = {
+            "userId": uid, "serviceToken": token, "yetAnotherServiceToken": token,
+            "locale": "zh_CN", "channel": "MI_APP_STORE",
+        }
+        if isinstance(client_id, str) and client_id:
+            cookies["deviceId"] = client_id
+        try:
+            response = self.session.post(
+                url, data=form, cookies=cookies, timeout=(4, 8), allow_redirects=False,
+                headers={
+                    "x-xiaomi-protocal-flag-cli": "PROTOCAL-HTTP2",
+                    "Accept-Encoding": "identity",
+                    "MIOT-ENCRYPT-ALGORITHM": "ENCRYPT-RC4",
+                },
+            )
+        except requests.RequestException:
+            self._close_session()
+            raise DeviceError("米家云连接失败或超时") from None
         if response.status_code in {401, 403}:
             raise DeviceError("米家云会话已失效或权限不足，请重新扫码并检查区服")
         if response.status_code != 200:
@@ -199,6 +299,8 @@ class Cloud:
                     return await self._run_request(endpoint, data)
 
     async def _run_request(self, endpoint, data):
+        if self.closed:
+            raise DeviceError("米家云连接已关闭")
         request = asyncio.create_task(asyncio.to_thread(self._post, endpoint, data))
         try:
             return await asyncio.shield(request)
@@ -206,6 +308,21 @@ class Cloud:
             # Cancelling the coroutine cannot stop the HTTP worker. Keep the lock until it exits.
             await asyncio.gather(request, return_exceptions=True)
             raise
+
+    async def _get(self, params):
+        return await self.request("miotspec/prop/get", {"params": params})
+
+    def _close_session(self):
+        if self.session is not None:
+            self.session.close()
+            self.session = None
+            self.default_cookies = None
+
+    async def close(self):
+        self.closed = True
+        await self.poller.close()
+        async with self.lock:
+            self._close_session()
 
     async def devices(self):
         devices = {}
@@ -266,6 +383,11 @@ class CloudDevice:
 
     async def read_after_write(self, properties):
         return await self._read(properties, priority=True)
+
+    async def poll(self, properties):
+        properties = tuple(properties)
+        rows = await self.cloud.poller.read(prop.request(self.did) for prop in properties)
+        return results_by_property(rows, properties)
 
     async def _read(self, properties, *, priority):
         result = await self.cloud.request("miotspec/prop/get", {

@@ -12,14 +12,15 @@ from pyhap.const import (
     CATEGORY_LIGHTBULB, CATEGORY_OUTLET, CATEGORY_SENSOR, CATEGORY_SWITCH, CATEGORY_THERMOSTAT,
 )
 
-from .backends import CloudDevice, DeviceError
+from .backends import CloudDevice, DeviceError, LanDevice
 from .management import write_private
 
 LOG = logging.getLogger(__name__)
 HAP_MODES = {"off": 0, "heat": 1, "cool": 2, "auto": 3}
 HAP_ACTIVITY = {"idle": 0, "heat": 1, "cool": 2}
 # A cloud write can be acknowledged before its state becomes visible to reads.
-POWER_READBACK_DELAYS = (0, .3, .6, 1, 1.5, 2)
+WRITE_READBACK_DELAYS = (0, .3, .6, 1, 1.5, 2)
+CLOUD_CONFIRMED_CHARACTERISTICS = {"On", "Brightness", "ColorTemperature"}
 
 
 @dataclass
@@ -157,7 +158,13 @@ class MiotAccessory(Accessory):
     def __init__(self, driver, spec, state_dir=None):
         self.spec = spec
         self.backend = spec.backend
+        self.batched_poll = isinstance(self.backend, CloudDevice) or (
+            isinstance(self.backend, LanDevice) and self.backend.poller is not None
+        )
         self.lock = asyncio.Lock()
+        self.write_revision = 0
+        self.new_write = asyncio.Event()
+        self.write_targets = {}
         self.confirmed = {}
         self.missing = set()
         self.last_error = None
@@ -234,11 +241,16 @@ class MiotAccessory(Accessory):
             raise
         if not changes:
             return
-        task = asyncio.create_task(self.write(binding.name, changes))
+        self.write_revision += 1
+        self.new_write.set()
+        task = asyncio.create_task(self.write(binding, changes, self.write_revision))
         self.pending.add(task)
         task.add_done_callback(self.pending.discard)
 
-    async def refresh(self):
+    async def refresh(self, *, poll=False):
+        if poll and self.batched_poll:
+            await self._refresh_state(self.backend.poll, poll=True)
+            return
         if self.spec.kind == "paired_switch":
             # These polls only read reachability, so a queued poll need not hold up commands.
             await self._refresh_state()
@@ -246,26 +258,37 @@ class MiotAccessory(Accessory):
         async with self.lock:
             await self._refresh_state()
 
-    async def _refresh_state(self):
-        values = await self._read_state(self.backend.read)
+    async def _refresh_state(self, read=None, *, poll=False):
+        values = await self._read_state(read or self.backend.read, poll=poll)
         if values is not None:
             self._publish_state(values)
 
-    async def _read_state(self, read):
+    async def _read_state(self, read, *, poll=False, revision=None):
+        if poll:
+            if self.pending or self.lock.locked():
+                return None
+            revision = self.write_revision
+        error = None
         try:
             values = await read(self.spec.readable_properties.values())
         except DeviceError as exc:
-            status = str(exc)
-            if status != self.last_error:
-                LOG.warning("%s：%s", self.display_name, status)
-            self.last_error = status
+            values = None
+            error = str(exc)
+        # A queued background poll must neither block writes nor overwrite newer state.
+        if revision is not None and revision != self.write_revision:
             return None
-        if self.last_error is not None:
-            LOG.info("%s 恢复读取", self.display_name)
-        self.last_error = None
+        self._record_read_error(error)
         return values
 
-    def _publish_state(self, values, *, confirm_power=False):
+    def _record_read_error(self, error):
+        if error is not None:
+            if error != self.last_error:
+                LOG.warning("%s：%s", self.display_name, error)
+        elif self.last_error is not None:
+            LOG.info("%s 恢复读取", self.display_name)
+        self.last_error = error
+
+    def _publish_state(self, values, *, immediate=()):
         for binding in self.bindings:
             try:
                 value = binding.read(values)
@@ -276,32 +299,54 @@ class MiotAccessory(Accessory):
             self.confirmed[binding.name] = value
             if self.spec.kind == "paired_switch" and self.pending:
                 continue
-            if confirm_power and binding.name == "On":
-                self._publish_on(value)
+            if binding.name in immediate:
+                self._publish_immediately(binding.name, value)
             else:
                 self.characteristics[binding.name].set_value(value)
 
-    def _publish_on(self, value):
-        characteristic = self.characteristics["On"]
+    def _publish_immediately(self, name, value):
+        characteristic = self.characteristics[name]
         characteristic.set_value(value, should_notify=False)
         self.publish(value, characteristic, immediate=True)
 
-    async def _confirm_power(self, prop, requested):
-        for delay in POWER_READBACK_DELAYS:
+    async def _confirm_cloud_write(self, revision):
+        self.new_write.clear()
+        last_values = None
+        last_error = None
+        for delay in WRITE_READBACK_DELAYS:
             if delay:
-                await asyncio.sleep(delay)
-            values = await self._read_state(self.backend.read_after_write)
-            value = values.get(prop) if values is not None else None
-            if type(value) in (int, bool) and value == requested:
-                break
-        # If the device never returned the requested value, publish the final usable reading.
-        if values is not None:
-            self._publish_state(values, confirm_power=True)
-        if (values is None or "On" in self.missing) and "On" in self.confirmed:
-            self._publish_on(self.confirmed["On"])
+                try:
+                    await asyncio.wait_for(self.new_write.wait(), delay)
+                except TimeoutError:
+                    pass
+            if revision != self.write_revision:
+                return None
+            try:
+                values = await self.backend.read_after_write(self.spec.readable_properties.values())
+            except DeviceError as error:
+                last_error = str(error)
+                continue
+            if revision != self.write_revision:
+                return None
+            last_values = values
+            try:
+                if all(binding.read(values) == target for binding, target in self.write_targets.values()):
+                    break
+            except (KeyError, ValueError, TypeError):
+                continue
+        # Keep the accessory writable while an acknowledged command is being confirmed.
+        if revision == self.write_revision:
+            self._record_read_error(last_error if last_values is None else None)
+        return last_values
 
-    async def write(self, name, changes):
+    async def write(self, binding, changes, revision):
+        name = binding.name
+        cloud = isinstance(self.backend, CloudDevice)
+        immediate = cloud and name in CLOUD_CONFIRMED_CHARACTERISTICS and self.spec.kind not in {
+            "momentary_switch", "paired_switch",
+        }
         async with self.lock:
+            self.write_targets.pop(name, None)
             try:
                 await self.backend.write(changes)
                 if self.spec.kind == "paired_switch":
@@ -313,26 +358,51 @@ class MiotAccessory(Accessory):
             except DeviceError as exc:
                 LOG.warning("%s 写入失败：%s", self.display_name, exc)
             else:
-                power = self.spec.properties.get("on")
-                if name == "On" and power in changes and isinstance(self.backend, CloudDevice):
-                    await self._confirm_power(power, changes[power])
-                    return
+                if immediate:
+                    self.write_targets[name] = (binding, binding.read(changes))
+            if revision != self.write_revision:
+                return
             if self.spec.kind == "paired_switch":
                 # The status property indicates reachability, not the last remote command.
                 # Send the accepted state (or roll it back on rejection) to the writing client too.
-                self._publish_on(self.last_command_on)
+                self._publish_immediately("On", self.last_command_on)
                 return
             # A HAP callback only queues a write. Use the actual readback to
             # confirm it and to undo optimistic values on failures.
-            await self._refresh_state()
-            if name in self.confirmed and (self.last_error or name in self.missing):
-                self.characteristics[name].set_value(self.confirmed[name])
+            if self.write_targets:
+                values = await self._confirm_cloud_write(revision)
+            else:
+                read = self.backend.read_after_write if cloud else self.backend.read
+                values = await self._read_state(read, revision=revision)
+            if revision != self.write_revision:
+                return
+            affected = self.write_targets.keys() | {name}
+            self.write_targets.clear()
+            if values is not None:
+                self._publish_state(values, immediate=affected if immediate else ())
+            for changed in affected:
+                if changed in self.confirmed and (values is None or changed in self.missing):
+                    previous = self.confirmed[changed]
+                    if immediate:
+                        self._publish_immediately(changed, previous)
+                    else:
+                        self.characteristics[changed].set_value(previous)
 
     async def run(self):
+        loop = asyncio.get_running_loop()
+        deadline = loop.time()
         while not self.driver.aio_stop_event.is_set():
-            await self.refresh()
+            await self.refresh(poll=True)
+            delay = self.spec.poll_interval
+            if self.batched_poll:
+                # Keep accessories on the same cadence independent of request duration.
+                now = loop.time()
+                deadline += delay
+                if deadline <= now:
+                    deadline = now + delay
+                delay = deadline - now
             try:
-                await asyncio.wait_for(self.driver.aio_stop_event.wait(), self.spec.poll_interval)
+                await asyncio.wait_for(self.driver.aio_stop_event.wait(), delay)
             except TimeoutError:
                 continue
 

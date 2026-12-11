@@ -4,6 +4,7 @@ import hashlib
 import os
 import re
 import tomllib
+from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -176,6 +177,7 @@ def load_config(path):
         session_file = settings.get("session_file", "cloud-session.json")
         cloud = Cloud(settings["region"], config_relative(path, session_file), app_session_dir=path.parent)
     devices = []
+    lan_climates = defaultdict(list)
     retired_aids = bridge.get("retired_aids", [])
     if not isinstance(retired_aids, list) or not all(type(aid) is int and aid >= 2 for aid in retired_aids):
         raise ValueError("bridge.retired_aids 必须是大于 1 的整数列表")
@@ -189,4 +191,12 @@ def load_config(path):
             raise ValueError(f"aid 重复：{device.aid}")
         aids.add(device.aid)
         devices.append(device)
+        if device.kind == "climate" and isinstance(device.backend, LanDevice):
+            key = (entry["host"], os.environ[entry["token_env"]].lower())
+            lan_climates[key].append(device.backend)
+    for (host, token), zones in lan_climates.items():
+        if len(zones) > 1:
+            poller = LanDevice(host, token).make_poller()
+            for zone in zones:
+                zone.poller = poller
     return Config(name, port, bridge.get("address"), config_relative(path, bridge.get("state_dir", "state")), devices, cloud)
