@@ -92,6 +92,7 @@ public struct SettingsWindowView: View {
         switch tab {
         case .general: GeneralSettingsTab(store: store)
         case .connection: ConnectionSettingsTab(store: store)
+        case .homeKitBridge: HomeKitBridgeSettings()
         case .appearance: AppearanceSettingsTab(store: store)
         case .privacy: PrivacySettingsTab(store: store)
         case .about: AboutSettingsTab(store: store)
@@ -103,6 +104,7 @@ public struct SettingsWindowView: View {
 enum SettingsTab: String, CaseIterable, Identifiable, Hashable {
     case general
     case connection
+    case homeKitBridge
     case appearance
     case privacy
     case about
@@ -113,6 +115,7 @@ enum SettingsTab: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .general: return L10n.tr("通用", "General")
         case .connection: return L10n.tr("家居连接", "Connections")
+        case .homeKitBridge: return L10n.tr("HomeKit 桥接", "HomeKit Bridge")
         case .appearance: return L10n.tr("外观", "Appearance")
         case .privacy: return L10n.tr("隐私与诊断", "Privacy & Diagnostics")
         case .about: return L10n.tr("关于", "About")
@@ -123,6 +126,7 @@ enum SettingsTab: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .general: return L10n.tr("通用", "General")
         case .connection: return L10n.tr("连接", "Connect")
+        case .homeKitBridge: return L10n.tr("桥接", "Bridge")
         case .appearance: return L10n.tr("外观", "Display")
         case .privacy: return L10n.tr("隐私", "Privacy")
         case .about: return L10n.tr("关于", "About")
@@ -133,6 +137,7 @@ enum SettingsTab: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .general: return "slider.horizontal.3"
         case .connection: return "link"
+        case .homeKitBridge: return "house.badge.wifi"
         case .appearance: return "circle.lefthalf.filled"
         case .privacy: return "lock"
         case .about: return "info.circle"
