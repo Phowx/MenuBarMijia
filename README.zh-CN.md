@@ -59,6 +59,10 @@ macOS 14 及以上，Apple Silicon 或 Intel。
 
 旧助手偏好、习惯和 API Key 会按指定范围清理，不删除设备账号或布局。账号会话和 HA Token 继续存于 macOS 钥匙串。旧演示选项会切换到已有的米家连接或 Home Assistant 设置流程。内置自动化与 LG webOS 直连已移除。
 
+## HomeKit 桥接
+
+[桥接后台和 launchd 安装脚本](bridge/README.md) 随本仓库维护。通过「设置 → 桥接」管理后台、发现米家设备、编辑配件映射，以及配对 Apple「家庭」。已安装过桥接的 Mac 可在 `bridge/` 目录运行 `python3 scripts/install_macos.py --upgrade` 升级。
+
 ## 本地构建
 
 本分支提供源码自行构建，不沿用原项目的 Homebrew 安装源或应用内更新渠道。
