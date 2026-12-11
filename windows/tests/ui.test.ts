@@ -446,6 +446,113 @@ describe("Windows device control and undo", () => {
   });
 });
 
+describe("Xiaomi session renewal", () => {
+  function seedRenewal(expiresAt?: number) {
+    const cloud = cloudFixture([]);
+    const settingsKey = "menumijia.windows.settings.v2";
+    const { miSession, ...settings } = JSON.parse(localStorage.getItem(settingsKey)!);
+    localStorage.setItem(settingsKey, JSON.stringify(settings));
+    let saved = { ...miSession, userId: "42", renewalToken: "previous-account", expiresAt };
+    const delegate = window.__TAURI_INTERNALS__!.invoke;
+    let exchanges = 0;
+    let accountStatus = 200;
+    let candidateStatus = 200;
+    const invoke = async (name: string, args: Record<string, unknown> = {}) => {
+      if (name === "secure_store_get" && args.name === "mi_session") return JSON.stringify(saved);
+      if (name === "secure_store_set" && args.name === "mi_session") saved = JSON.parse(String(args.value));
+      if (name === "native_http") {
+        const url = String(args.url);
+        const headers = args.headers as Record<string, string>;
+        if (url.startsWith("https://account.xiaomi.com/pass/serviceLogin?")) {
+          exchanges += 1;
+          assert.equal(headers.Cookie, "userId=42; passToken=previous-account");
+          return { status: accountStatus, headers: {}, body: JSON.stringify({ code: 0, ssecurity: miSession.ssecurity, location: "https://api.io.mi.com/sts" }) };
+        }
+        if (url === "https://api.io.mi.com/sts") {
+          return { status: 200, headers: { "Set-Cookie": "serviceToken=renewed-service; Path=/\npassToken=renewed-account; Path=/" }, body: "" };
+        }
+        if (url.includes("device_list")) {
+          if (expiresAt === undefined && headers.Cookie?.includes("serviceToken=fixture-token")) {
+            return { status: 401, headers: {}, body: "" };
+          }
+          if (candidateStatus !== 200 && headers.Cookie?.includes("serviceToken=renewed-service")) {
+            return { status: candidateStatus, headers: {}, body: "" };
+          }
+        }
+      }
+      return delegate(name, args);
+    };
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { value: { invoke }, configurable: true });
+    return {
+      cloud, settingsKey, saved: () => saved, exchanges: () => exchanges,
+      setAccountStatus: (status: number) => { accountStatus = status; },
+      setCandidateStatus: (status: number) => { candidateStatus = status; },
+    };
+  }
+
+  for (const knownExpiry of [true, false]) {
+    it(`renews from ${knownExpiry ? "the saved expiry date at launch" : "a cloud response without a saved expiry"}`, async () => {
+      const fixture = seedRenewal(knownExpiry ? Date.now() - 1_000 : undefined);
+      new MenuMijiaWindowsApp(element("#app"));
+      await waitFor(() => fixture.saved().serviceToken === "renewed-service" && fixture.cloud.completedReads() > 0);
+      assert.equal(fixture.saved().renewalToken, "renewed-account");
+      assert.equal(fixture.exchanges(), 1);
+      assert.equal(document.querySelector("#btn-cloud-rescan"), null);
+      assert.equal(JSON.parse(localStorage.getItem(fixture.settingsKey)!).miSession, undefined);
+    });
+  }
+
+  it("checks the wall clock on the first poll after a simulated sleep", async () => {
+    const fixture = seedRenewal(Date.now() + 600_000);
+    const timerWindow = window as unknown as { setInterval: (handler: () => void, timeout?: number) => number };
+    const originalSetInterval = timerWindow.setInterval;
+    let runTimerTick: (() => void) | undefined;
+    timerWindow.setInterval = (handler) => {
+      runTimerTick = () => handler();
+      return 1;
+    };
+    try {
+      new MenuMijiaWindowsApp(element("#app"));
+    } finally {
+      timerWindow.setInterval = originalSetInterval;
+    }
+    await waitFor(() => fixture.cloud.completedReads() > 0);
+    assert.equal(fixture.exchanges(), 0);
+    assert.ok(runTimerTick);
+    const realNow = Date.now;
+    try {
+      Date.now = () => realNow() + 900_000;
+      runTimerTick();
+    } finally {
+      Date.now = realNow;
+    }
+    await waitFor(() => fixture.saved().serviceToken === "renewed-service");
+    assert.equal(fixture.exchanges(), 1);
+  });
+
+  it("keeps the stored credential during a temporary failure and reuses the candidate on retry", async () => {
+    const fixture = seedRenewal(Date.now() - 1_000);
+    fixture.setCandidateStatus(503);
+    new MenuMijiaWindowsApp(element("#app"));
+    await waitFor(() => document.querySelector("[data-cloud-error]")?.textContent?.includes("暂时无法续期") === true);
+    assert.equal(fixture.saved().renewalToken, "previous-account");
+    assert.equal(document.querySelector("#btn-cloud-rescan"), null);
+    fixture.setCandidateStatus(200);
+    await click("#btn-cloud-resync");
+    await waitFor(() => fixture.saved().serviceToken === "renewed-service");
+    assert.equal(fixture.exchanges(), 1);
+  });
+
+  it("requests a new scan only after Xiaomi rejects the stored account credential", async () => {
+    const fixture = seedRenewal(Date.now() - 1_000);
+    fixture.setAccountStatus(403);
+    new MenuMijiaWindowsApp(element("#app"));
+    await waitFor(() => !!document.querySelector("#btn-cloud-rescan") && fixture.saved().renewalToken === undefined);
+    assert.equal(fixture.saved().serviceToken, "fixture-token");
+    assert.equal(fixture.exchanges(), 1);
+  });
+});
+
 describe("Silent Xiaomi cloud refresh (#81)", { concurrency: false }, () => {
   async function readyCloudApp(configure?: (cloud: ReturnType<typeof cloudFixture>) => void): Promise<{
     cloud: ReturnType<typeof cloudFixture>;

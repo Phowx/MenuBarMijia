@@ -28,6 +28,7 @@ import {
   MiAccountLogin,
   MiCloudClient,
   MiCloudError,
+  MiSessionRenewalRejected,
   MiotCommandMapper,
   MiotSpecResolver,
   MiotSynthesizer,
@@ -239,7 +240,7 @@ describe("Secure credential storage (#28 / #27 / #49)", () => {
     assert.equal(json.includes("sk-live"), false);
   });
 
-  it("parses old sessions but never writes passToken back (#27)", () => {
+  it("discards old plaintext tokens and only accepts new renewal credentials from Credential Manager", () => {
     const old = JSON.stringify(session);
     const parsed = parseMiSession(old);
     assert.equal(parsed?.userId, "100");
@@ -248,7 +249,8 @@ describe("Secure credential storage (#28 / #27 / #49)", () => {
     assert.equal(storedSession.includes("passToken"), false);
     assert.equal(storedSession.includes("account-level-pass-token"), false);
     assert.equal(sessionWithoutPassToken(session).passToken, "");
-    assert.equal(credentialsFromSettings({ miSession: session }).miSession?.passToken, "");
+    assert.equal(credentialsFromSettings({ miSession: parsed }).miSession?.passToken, "");
+    assert.equal(parseMiSession(serializeMiSession(session))?.passToken, "");
   });
 
   it("writes fixed credential names and deletes cleared ones", async () => {
@@ -258,7 +260,7 @@ describe("Secure credential storage (#28 / #27 / #49)", () => {
       calls.filter((call) => call.cmd === "secure_store_set").map((call) => call.name).sort(),
       ["assistant_api_key", "ha_token", "mi_session"]
     );
-    assert.equal(store.get("mi_session")?.includes("passToken"), false);
+    assert.equal(JSON.parse(store.get("mi_session")!).renewalToken, session.passToken);
 
     await vault.persist({ miSession: session, haToken: "", assistantApiKey: "" });
     assert.deepEqual(
@@ -277,7 +279,7 @@ describe("Secure credential storage (#28 / #27 / #49)", () => {
     });
     const loaded = await vault.load();
     assert.equal(loaded.miSession?.userId, "100");
-    assert.equal(loaded.miSession?.passToken, "");
+    assert.equal(loaded.miSession?.passToken, session.passToken);
     assert.equal(loaded.haToken, "ha-token");
     assert.equal(loaded.assistantApiKey, "sk-live");
 
@@ -394,6 +396,7 @@ describe("MiAccountLogin", () => {
     assert.equal(session.userId, "1234567890");
     assert.equal(maskedMiUserId(session.userId), "12****90");
     assert.equal(session.serviceToken, "tok123");
+    assert.equal(session.passToken, "pt");
     assert.equal(miSessionExpiry(session), "valid");
   });
 
@@ -416,6 +419,40 @@ describe("MiAccountLogin", () => {
     assert.ok(maxAge.expiresAt! >= before + 60_000 && maxAge.expiresAt! <= Date.now() + 60_000);
     const undated = await loginWithCookie("serviceToken=current; Expires=bad, other=1; Max-Age=0");
     assert.equal(undated.expiresAt, undefined);
+  });
+
+  it("exchanges only the account credential and keeps Xiaomi's rotated credentials", async () => {
+    const previous = { userId: "42", cUserId: "old-cu", ssecurity: "AQID", serviceToken: "old-service", passToken: "old-account", region: "sg", expiresAt: 1 };
+    let requests = 0;
+    const accountLogin = new MiAccountLogin(async (req): Promise<HttpResponse> => {
+      requests += 1;
+      assert.equal(req.followRedirects, false);
+      if (requests === 1) {
+        assert.equal(req.url, "https://account.xiaomi.com/pass/serviceLogin?_json=true&sid=xiaomiio");
+        assert.equal(req.headers?.Cookie, "userId=42; passToken=old-account");
+        return { status: 200, headers: {}, body: '&&&START&&&{"code":0,"userId":42,"ssecurity":"BAUG","location":"https://sg.api.io.mi.com/sts"}' };
+      }
+      assert.equal(req.url, "https://sg.api.io.mi.com/sts");
+      assert.equal(req.headers?.Cookie, undefined);
+      return { status: 200, headers: { "Set-Cookie": "serviceToken=new-service; Max-Age=3600\npassToken=new-account; Path=/\ncUserId=new-cu; Path=/" }, body: "" };
+    });
+    const session = await accountLogin.renew(previous);
+    assert.equal(requests, 2);
+    assert.deepEqual(session, { ...previous, cUserId: "new-cu", ssecurity: "BAUG", serviceToken: "new-service", passToken: "new-account", expiresAt: session.expiresAt });
+    assert.equal(miSessionExpiry(session), "expiringSoon");
+  });
+
+  it("distinguishes an account denial from an invalid callback and never visits that callback", async () => {
+    const previous = { userId: "42", cUserId: "", ssecurity: "AQID", serviceToken: "old-service", passToken: "old-account", region: "cn" };
+    const refused = new MiAccountLogin(async () => ({ status: 403, headers: {}, body: "" }));
+    await assert.rejects(refused.renew(previous), MiSessionRenewalRejected);
+    let requests = 0;
+    const otherHost = new MiAccountLogin(async () => {
+      requests += 1;
+      return { status: 200, headers: {}, body: '{"location":"https://account.xiaomi.com.example.test/sts"}' };
+    });
+    await assert.rejects(otherHost.renew(previous), MiCloudError);
+    assert.equal(requests, 1);
   });
 });
 

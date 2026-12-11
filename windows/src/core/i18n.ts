@@ -236,6 +236,9 @@ const CATALOG: Readonly<Record<string, readonly [string, string]>> = {
   "尚未同步到米家设备": ["尚未同步到米家设备", "No Mi Home devices synced yet"],
   "当前地区（{region}）没有设备，可尝试切换地区": ["当前地区（{region}）没有设备，可尝试切换地区", "No devices in this region ({region}); try switching regions"],
   "重新同步设备": ["重新同步设备", "Sync devices again"],
+  "正在续期米家授权…": ["正在续期米家授权…", "Renewing Xiaomi Home sign-in…"],
+  "暂时无法续期米家授权，稍后会自动重试。": ["暂时无法续期米家授权，稍后会自动重试。", "Xiaomi Home sign-in could not renew. It will retry shortly."],
+  "重试续期": ["重试续期", "Retry renewal"],
   "切换账号 / 设置": ["切换账号 / 设置", "Switch account / Settings"],
 
   // Layout menus
