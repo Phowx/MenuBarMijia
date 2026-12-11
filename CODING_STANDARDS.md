@@ -39,7 +39,7 @@ In `ControlCenterPanel` when `isCompactGridMode` is active:
 
 - MIoT synthesis and command mapping remain covered by `Tests/Fixtures/miot_golden.json` in Swift and Windows; cloud region order remains covered by `region_golden.json`.
 - Per ADR-0010, macOS no longer implements language parsing, AI providers, recommendations, habit learning or GrokBall. Their corpora remain for the independent Windows implementation; do not reintroduce retired macOS modules solely for parity.
-- Structured actions and undo are shared infrastructure for cards, quick actions and Mac-state automation. They must not depend on a language parser, model configuration or habit recorder.
+- Structured actions and undo are shared infrastructure for cards, quick actions and system shortcuts. They must not depend on a language parser, model configuration or habit recorder.
 
 ## 7. Retired Timer Data
 

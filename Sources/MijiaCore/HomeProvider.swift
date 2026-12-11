@@ -4,8 +4,6 @@ import os
 public enum HomeBackend: String, CaseIterable, Identifiable, Sendable {
     case homeAssistant = "homeAssistant"
     case xiaomiCloud = "xiaomiCloud"
-    /// A built-in virtual home that works without an account and never touches the network (#47).
-    case demo = "demo"
 
     public var id: String { rawValue }
 
@@ -13,7 +11,6 @@ public enum HomeBackend: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .homeAssistant: return "Home Assistant"
         case .xiaomiCloud: return L10n.tr("米家云端直连", "Xiaomi Cloud Direct")
-        case .demo: return L10n.tr("演示模式", "Demo Mode")
         }
     }
 }

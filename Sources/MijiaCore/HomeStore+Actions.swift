@@ -1,7 +1,12 @@
 import Foundation
 
-// Shared execution for explicit device actions and Mac-state automation.
+// Shared execution for explicit device actions.
 extension HomeStore {
+    /// Devices that support the primary action in the panel, Shortcuts and URL commands.
+    public var controllableDevices: [SmartDevice] {
+        devices.filter { $0.isPrimaryToggleable && $0.isOnline && !hiddenDeviceIds.contains($0.id) }
+    }
+
     @discardableResult
     func executeIntentPlan(_ plan: IntentPlan, undoDuration: TimeInterval? = nil) async -> IntentPlan {
         let context = controlContextID
@@ -255,10 +260,9 @@ extension HomeStore {
 
         case (.power(let on), .tv(var s)):
             let wasOn = s.state != "off" && s.state != "standby"
-            let powerEntity = LGWebOSProtocol.isLGEntity(s.mediaEntityId) ? LGWebOSProtocol.powerEntityId : s.mediaEntityId
+            let powerEntity = s.mediaEntityId
             let restore = DeviceCommand.setSwitch(entityId: powerEntity, isOn: wasOn)
             s.state = on ? "on" : "standby"
-            if on { s.isScreenOff = false }
             updated.kind = .tv(s)
             return DeviceEffect(
                 updated: updated,

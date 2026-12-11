@@ -51,11 +51,8 @@ extension HomeStore {
         case .tv(var s):
             let turnOn = (s.state == "off" || s.state == "standby")
             s.state = turnOn ? "on" : "standby"
-            if turnOn { s.isScreenOff = false }
             updated.kind = .tv(s)
-            if LGWebOSProtocol.isLGEntity(s.mediaEntityId) {
-                command = .setSwitch(entityId: LGWebOSProtocol.powerEntityId, isOn: turnOn)
-            } else if turnOn, let btnId = s.turnOnButtonId {
+            if turnOn, let btnId = s.turnOnButtonId {
                 command = .pressButton(entityId: btnId)
             } else {
                 toggleExpanded(device.id)
@@ -393,31 +390,13 @@ extension HomeStore {
         devices[idx].kind = .tv(s)
         lockOptimistic(deviceId, duration: .seconds(2.0))
 
-        let entityId = LGWebOSProtocol.isLGEntity(s.mediaEntityId) ? LGWebOSProtocol.muteEntityId : s.mediaEntityId
         dispatchImmediate(
             deviceId: deviceId,
             fallback: previous,
-            command: .setSwitch(entityId: entityId, isOn: s.isMuted)
+            command: .setSwitch(entityId: s.mediaEntityId, isOn: s.isMuted)
         )
     }
 
-    public func toggleTVScreenOff(_ deviceId: String) {
-        guard let idx = devices.firstIndex(where: { $0.id == deviceId }),
-              case .tv(var s) = devices[idx].kind else { return }
-        let previous = devices[idx]
-        s.isScreenOff.toggle()
-        if !s.isScreenOff && (s.state == "off" || s.state == "standby") {
-            s.state = "on"
-        }
-        devices[idx].kind = .tv(s)
-        lockOptimistic(deviceId, duration: .seconds(2.2))
-
-        dispatchImmediate(
-            deviceId: deviceId,
-            fallback: previous,
-            command: .setSwitch(entityId: LGWebOSProtocol.screenOffEntityId, isOn: s.isScreenOff)
-        )
-    }
 
     public func selectTVSource(_ deviceId: String, source: String) {
         guard let idx = devices.firstIndex(where: { $0.id == deviceId }),
@@ -425,7 +404,6 @@ extension HomeStore {
         let previous = devices[idx]
         s.currentSource = source
         s.state = "on"
-        s.isScreenOff = false
         devices[idx].kind = .tv(s)
         lockOptimistic(deviceId, duration: .seconds(2.5))
 

@@ -117,7 +117,7 @@ struct MiAccountLoginTests {
                 return (200, [:], #"&&&START&&&{"userId":42,"ssecurity":"c3M=","cUserId":"c","passToken":"p","location":"https://sts.example/sts?x=1"}"#)
             }
             if url.hasPrefix("https://sts.example") {
-                return (200, ["Set-Cookie": "serviceToken=tok123; path=/; domain=.example"], "ok")
+                return (200, ["Set-Cookie": "serviceToken=tok123; Max-Age=7200; path=/; domain=.example"], "ok")
             }
             return (404, [:], "")
         }
@@ -128,8 +128,42 @@ struct MiAccountLoginTests {
             longPollURL: URL(string: "https://lp.example/poll")!,
             timeout: 30
         )
+        let start = Date()
         let session = try await login.waitForScan(ticket)
-        #expect(session == MiSession(userId: "42", cUserId: "c", ssecurity: "c3M=", serviceToken: "tok123", region: "cn"))
+        #expect(session.serviceToken == "tok123")
+        #expect(session.userId == "42")
+        let expiry = try #require(session.expiresAt)
+        #expect(expiry >= start.addingTimeInterval(7200))
+        #expect(expiry <= Date().addingTimeInterval(7200))
+        #expect(try JSONDecoder().decode(MiSession.self, from: JSONEncoder().encode(session)) == session)
+    }
+
+    @Test("Expiry metadata belongs to the service token and Max-Age takes precedence")
+    func serviceTokenExpiryParsing() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let url = try #require(URL(string: "https://sts.example"))
+        let dated = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+            headerFields: ["Set-Cookie": "other=x; Max-Age=120, serviceToken=fixture; Expires=Wed, 09 Jun 2099 10:18:14 GMT; Max-Age=3600"]))
+        let undated = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+            headerFields: ["Set-Cookie": "other=x; Max-Age=120, serviceToken=fixture; Path=/"]))
+        #expect(MiAccountLogin.parseSetCookieExpiry(named: "serviceToken", in: dated, now: now) == now.addingTimeInterval(3600))
+        #expect(MiAccountLogin.parseSetCookieExpiry(named: "serviceToken", in: undated, now: now) == nil)
+        let expiresOnly = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+            headerFields: ["Set-Cookie": "serviceToken=fixture; Expires=Tue, 08 Jun 2027 10:18:14 GMT, other=x; Max-Age=120"]))
+        #expect(MiAccountLogin.parseSetCookieExpiry(named: "serviceToken", in: expiresOnly, now: now) == Date(timeIntervalSince1970: 1812449894))
+    }
+
+    @Test("Older sessions decode without guessing an expiry and the warning starts at three days")
+    func legacyAndWarningBoundary() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let legacy = try JSONDecoder().decode(MiSession.self, from: Data(#"{"userId":"42","cUserId":"c","ssecurity":"s","serviceToken":"t","region":"cn"}"#.utf8))
+        #expect(legacy.expiryState(at: .distantFuture) == .valid)
+        let expiry = now.addingTimeInterval(3 * 24 * 3600)
+        var dated = legacy
+        dated.expiresAt = expiry
+        #expect(dated.expiryState(at: now.addingTimeInterval(-1)) == .valid)
+        #expect(dated.expiryState(at: now) == .expiringSoon(expiresAt: expiry))
+        #expect(dated.expiryState(at: expiry) == .expired)
     }
 
     @Test(

@@ -324,6 +324,23 @@ struct SnapshotTests {
         }
     }
 
+    @Test("Expired Xiaomi session has an in-panel recovery action and the QR card fits the minimum panel")
+    func miRescanAtMinimumSize() async throws {
+        let fixture = try await SnapshotFixture(miSession: MiSession(
+            userId: "42", cUserId: "c", ssecurity: "fixture", serviceToken: "fixture",
+            expiresAt: .distantPast
+        ))
+        defer { fixture.restore() }
+        // The notice remains stable across runs and time zones.
+        fixture.store.lastSnapshotAt = nil
+        let previewURL = try #require(URL(string: "https://example.test/mi-qr-fixture"))
+        let ticket = QRLoginTicket(qrImageURL: previewURL, loginURL: previewURL, longPollURL: previewURL, timeout: 600)
+        let size = CGSize(width: 340, height: 360)
+        assertRendered(snapshotReady(ControlCenterPanel(store: fixture.store)), size: size, named: "expired-panel")
+        assertRendered(snapshotReady(MiRescanCard(region: "cn", previewTicket: ticket, onCancel: {}, onComplete: { _ in })
+            .padding(16)), size: size, named: "rescan-card")
+    }
+
     @Test("Editing keeps the type selector visible on compact relay cards")
     func switchTypeEditorSnapshot() async throws {
         let fixture = try await SnapshotFixture()
@@ -449,7 +466,7 @@ private struct SnapshotFixture {
     private let previousTemperatureUnit: String?
     private let previousLanguage: AppLanguage
 
-    init() async throws {
+    init(miSession: MiSession? = nil) async throws {
         previousLanguage = L10n.currentLanguage
         L10n.currentLanguage = .zhHans
         previousAppearance = UserDefaults.standard.string(forKey: AppAppearance.storageKey)
@@ -467,8 +484,12 @@ private struct SnapshotFixture {
         // The panel's `.task` checks for updates; keep the snapshot offline and deterministic.
         defaults.set(false, forKey: "automatically_checks_for_updates")
 
+        if let miSession {
+            MiSessionStore.save(miSession, defaults: defaults)
+            defaults.set(HomeBackend.xiaomiCloud.rawValue, forKey: "home_backend")
+        }
         store = HomeStore(
-            provider: MockHomeProvider(snapshot: DemoHomeProvider.defaultHome(includeCamera: false)),
+            provider: MockHomeProvider(snapshot: PanelTestHome.defaultHome(includeCamera: false)),
             defaultsSuiteName: suiteName
         )
 

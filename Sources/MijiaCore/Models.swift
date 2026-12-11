@@ -294,8 +294,6 @@ public struct TVSpec: Equatable, Sendable {
     public var state: String
     public var volumePercent: Int
     public var isMuted: Bool
-    public var isScreenOff: Bool
-    public var isPairingPromptActive: Bool
     public var currentSource: String?
     public var availableSources: [String]
     public var turnOnButtonId: String?
@@ -305,8 +303,6 @@ public struct TVSpec: Equatable, Sendable {
         state: String,
         volumePercent: Int,
         isMuted: Bool = false,
-        isScreenOff: Bool = false,
-        isPairingPromptActive: Bool = false,
         currentSource: String? = nil,
         availableSources: [String] = [],
         turnOnButtonId: String? = nil
@@ -315,8 +311,6 @@ public struct TVSpec: Equatable, Sendable {
         self.state = state
         self.volumePercent = volumePercent
         self.isMuted = isMuted
-        self.isScreenOff = isScreenOff
-        self.isPairingPromptActive = isPairingPromptActive
         self.currentSource = currentSource
         self.availableSources = availableSources
         self.turnOnButtonId = turnOnButtonId
@@ -361,7 +355,6 @@ public enum CameraStreamSource: Equatable, Sendable {
     case liveMP4(URL, mjpegFallback: URL?)
     case mjpeg(URL)
     case snapshot(URL)
-    case demo(deviceId: String)
 }
 
 public struct SensorSpec: Equatable, Sendable {
@@ -685,9 +678,6 @@ public struct SmartDevice: Identifiable, Equatable, Sendable {
             return "\(playStr) · \(volStr)"
 
         case .tv(let s):
-            if s.isPairingPromptActive {
-                return L10n.tr("请在电视上点击「允许」配对", "Accept pairing prompt on TV")
-            }
             if s.state == "off" || s.state == "standby" {
                 return L10n.tr("已关机 · 可唤醒", "Standby · Ready to Wake")
             }
@@ -696,9 +686,6 @@ public struct SmartDevice: Identifiable, Equatable, Sendable {
                 parts.append(src)
             } else {
                 parts.append(L10n.tr("在线", "Online"))
-            }
-            if s.isScreenOff {
-                parts.append(L10n.tr("已熄屏", "Screen Off"))
             }
             parts.append(s.isMuted ? L10n.tr("已静音", "Muted") : L10n.tr("音量 \(s.volumePercent)%", "Vol \(s.volumePercent)%"))
             return parts.joined(separator: " · ")

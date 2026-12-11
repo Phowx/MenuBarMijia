@@ -54,7 +54,6 @@ extension HomeStore {
 
     /// A button-driven retry, so denied Keychain access never causes a background prompt loop.
     public func retryCredentials() {
-        guard homeBackend != .demo else { return }
         if userDefaults === UserDefaults.standard || credentialVault != nil {
             (credentialVault ?? .shared).retryReading()
         }
@@ -82,11 +81,19 @@ extension HomeStore {
             eventTask?.cancel()
             shutdownCurrentProvider()
             provider = makeHAProvider(baseURLString: serverURLString, token: token)
-        case .demo:
-            return
         }
         startListening()
     }
 
     public var visibleConnectionIssue: ConnectionIssue? { credentialIssue ?? connectionIssue }
+
+    public var miSessionExpiryDate: Date? { activeMiSession?.expiresAt }
+
+    public var miSessionRegion: String { activeMiSession?.region ?? miCloudRegion.rawValue }
+
+    public func miSessionExpiryState(at now: Date = Date()) -> MiSessionExpiryState {
+        guard homeBackend == .xiaomiCloud else { return .valid }
+        if connectionIssue?.recovery == .rescan { return .expired }
+        return MiSessionExpiryPolicy.state(expiresAt: miSessionExpiryDate, now: now)
+    }
 }

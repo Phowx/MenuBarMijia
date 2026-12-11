@@ -52,9 +52,6 @@ final class UnsupportedDeviceScanner {
 
         do {
             switch store.homeBackend {
-            case .demo:
-                // Strictly offline: nothing is skipped, and nothing may be requested (#47).
-                devices = []
             case .xiaomiCloud:
                 devices = try await Self.scanMiCloud()
             case .homeAssistant:

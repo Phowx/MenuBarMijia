@@ -15,7 +15,7 @@ import MijiaCore
 struct MenuBarPanelControllerTests {
     private func makeStore() async throws -> (HomeStore, String) {
         let suite = "test.panel.controller.\(UUID().uuidString)"
-        let mock = MockHomeProvider(snapshot: DemoHomeProvider.defaultHome())
+        let mock = MockHomeProvider(snapshot: PanelTestHome.defaultHome())
         let store = HomeStore(provider: mock, defaultsSuiteName: suite)
         for _ in 0..<200 where store.devices.isEmpty {
             try await Task.sleep(for: .milliseconds(10))
@@ -552,7 +552,7 @@ struct MenuBarPanelControllerTests {
             RoomArea(id: "r7", name: "次卧", sortOrder: 6),
             RoomArea(id: "r8", name: "卫生间", sortOrder: 7)
         ]
-        var base = DemoHomeProvider.defaultHome()
+        var base = PanelTestHome.defaultHome()
         base.rooms = rooms
         base.environmentReadings = []
         base.scenes = []
@@ -634,7 +634,7 @@ struct MenuBarPanelControllerTests {
     func cameraLivePanelAttachesHostingViewAndOrdersAboveMenuBarPanel() async throws {
         let suite = "MenuBarPanelTests-camera-\(UUID().uuidString)"
         defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
-        let store = HomeStore(provider: MockHomeProvider(snapshot: DemoHomeProvider.defaultHome()), defaultsSuiteName: suite)
+        let store = HomeStore(provider: MockHomeProvider(snapshot: PanelTestHome.defaultHome()), defaultsSuiteName: suite)
         for _ in 0..<50 where store.devices.isEmpty {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -738,7 +738,7 @@ struct MenuBarPanelControllerTests {
         defaults.set(true, forKey: "compact_grid_mode")
 
         let store = HomeStore(
-            provider: MockHomeProvider(snapshot: DemoHomeProvider.defaultHome(includeCamera: false)),
+            provider: MockHomeProvider(snapshot: PanelTestHome.defaultHome(includeCamera: false)),
             defaultsSuiteName: suite
         )
         for _ in 0..<200 where store.devices.isEmpty { try await Task.sleep(for: .milliseconds(10)) }

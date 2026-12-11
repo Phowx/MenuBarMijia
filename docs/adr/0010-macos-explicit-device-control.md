@@ -4,9 +4,11 @@
 
 macOS 自用版移除文字与语音指令、AI 服务、GrokBall、主动推荐和习惯学习。保留米家云、Home Assistant、演示模式、设备搜索、卡片控制、快捷动作、撤销、历史读数、提醒和 Mac 状态自动化。
 
+后续调整移除了 macOS 演示后端、Mac 状态自动化和 LG webOS 局域网直连。旧演示选项切换为已有的米家连接或 Home Assistant 设置流程。原自动化规则与电视配对记录保留在本机供旧版本使用。通过 Home Assistant 提供的设备和场景继续使用该后端。
+
 ## 共享执行逻辑
 
-`DeviceIntent`、`IntentOperation`、`IntentPlan` 是结构化设备操作，不再表示语言或模型输出。`HomeStore+Actions.swift` 保留能力校验、同设备顺序执行、设备间并发、乐观状态、失败回滚与逆向命令。系统自动化复用该路径。手动卡片及快捷动作保留原有控制入口，不进行习惯记录。
+`DeviceIntent`、`IntentOperation`、`IntentPlan` 是结构化设备操作，不再表示语言或模型输出。`HomeStore+Actions.swift` 保留能力校验、同设备顺序执行、设备间并发、乐观状态、失败回滚与逆向命令。手动卡片及快捷动作保留原有控制入口，不进行习惯记录。
 
 撤销直接调用 `undoLastAction` 或 `undoTurnAllOff`，无需解析“撤销”文字。横幅消失后仍可在十分钟内点击撤销按钮；切换连接上下文会清除两个入口。撤销失败时回滚对应界面状态并明确报告失败。
 

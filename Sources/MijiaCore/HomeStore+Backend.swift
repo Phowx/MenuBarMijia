@@ -6,9 +6,6 @@ extension HomeStore {
 
     public var serverHostSummary: String {
         let _ = effectiveLanguage
-        if homeBackend == .demo {
-            return L10n.tr("演示模式（虚拟设备）", "Demo Mode (Virtual Devices)")
-        }
         if homeBackend == .xiaomiCloud {
             return miSessionMaskedUserId.map { L10n.tr("米家云端 (\($0))", "Xiaomi Cloud (\($0))") }
                 ?? L10n.tr("米家云端 (未登录)", "Xiaomi Cloud (Signed Out)")
@@ -19,64 +16,6 @@ extension HomeStore {
         return serverURLString
             .replacingOccurrences(of: "http://", with: "")
             .replacingOccurrences(of: "https://", with: "")
-    }
-
-    // MARK: - LG TV & Provider Events
-
-    func startLGWebOSIfNeeded() {
-        guard homeBackend != .demo else { return }
-        let client = LGWebOSClient(
-            config: lgConfig,
-            onDeviceUpdated: { [weak self] dev in
-                Task { @MainActor [weak self] in
-                    self?.applyLGDeviceUpdate(dev)
-                }
-            },
-            onClientKeyRegistered: { [weak self] key in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.lgConfig.clientKey = key
-                    self.showToast(L10n.tr("已成功配对 \(self.lgConfig.name)", "Paired with \(self.lgConfig.name)"))
-                }
-            },
-            onSecurityFailure: { [weak self] message in
-                Task { @MainActor [weak self] in
-                    self?.showToast(message, isError: true)
-                }
-            }
-        )
-        self.lgWebOSClient = client
-        if lgConfig.isEnabled && lgConfig.hasConfiguredHost {
-            Task { await client.start() }
-        }
-    }
-
-    func applyLGDeviceUpdate(_ dev: SmartDevice) {
-        // Demo mode never shows the LAN TV tile (#47), and a disabled or unconfigured TV drops it too.
-        guard homeBackend != .demo, lgConfig.isEnabled, lgConfig.hasConfiguredHost else {
-            latestLGDevice = nil
-            devices.removeAll { $0.id == dev.id }
-            return
-        }
-        latestLGDevice = dev
-        rawDeviceNames[dev.id] = dev.name
-        let now = ContinuousClock.now
-        if let lockTime = optimisticLockUntil[dev.id], now < lockTime {
-            return
-        }
-        if let idx = devices.firstIndex(where: { $0.id == dev.id }) {
-            devices[idx] = dev
-        } else {
-            devices.append(dev)
-            if favoriteDeviceIds.contains(dev.id) == false && favoriteOrder.count < 8 {
-                favoriteDeviceIds.insert(dev.id)
-                favoriteOrder.insert(dev.id, at: 0)
-            }
-        }
-        applyDeviceAliases()
-        if !rooms.contains(where: { $0.id == dev.roomId || $0.name == dev.roomName }) {
-            rooms.append(RoomArea(id: dev.roomId, name: dev.roomName, sortOrder: 1))
-        }
     }
 
     public func startListening() {
@@ -158,12 +97,7 @@ extension HomeStore {
         case .snapshotUpdated(let snapshot):
             lastSnapshotAt = Date()
             if !hasReceivedInitialSnapshot { hasReceivedInitialSnapshot = true }
-            var nextRooms = snapshot.rooms
-            if let lgDev = latestLGDevice, lgConfig.isEnabled,
-               !nextRooms.contains(where: { $0.id == lgDev.roomId || $0.name == lgDev.roomName }) {
-                nextRooms.append(RoomArea(id: lgDev.roomId, name: lgDev.roomName, sortOrder: 1))
-            }
-            if rooms != nextRooms { rooms = nextRooms }
+            if rooms != snapshot.rooms { rooms = snapshot.rooms }
             if homes != snapshot.homes { homes = snapshot.homes }
             if environmentReadings != snapshot.environmentReadings {
                 environmentReadings = snapshot.environmentReadings
@@ -186,16 +120,6 @@ extension HomeStore {
                     merged.append(local)
                 } else {
                     merged.append(incoming)
-                }
-            }
-            if let lgDev = latestLGDevice, lgConfig.isEnabled,
-               !merged.contains(where: { $0.id == lgDev.id }) {
-                rawDeviceNames[lgDev.id] = lgDev.name
-                if let lockTime = optimisticLockUntil[lgDev.id], now < lockTime,
-                   let local = existingById[lgDev.id] {
-                    merged.insert(local, at: 0)
-                } else {
-                    merged.insert(lgDev, at: 0)
                 }
             }
             // Compare the displayed names so aliases do not cause two observable writes per snapshot.
@@ -236,12 +160,10 @@ extension HomeStore {
     }
 
     /// Updates `sensorHistory.connectionScope` so sensors on different Home Assistant servers,
-    /// Xiaomi Cloud accounts, or Demo mode never share or overwrite each other's time series.
+    /// or Xiaomi Cloud accounts never share or overwrite each other's time series.
     func syncSensorHistoryScope() {
         let scope: String
         switch homeBackend {
-        case .demo:
-            scope = "demo"
         case .homeAssistant:
             let normalized = HAWebSocketProvider.canonicalHistoryScopeURL(serverURLString)
             scope = "ha:\(normalized)"
@@ -331,7 +253,6 @@ extension HomeStore {
     /// Shows a found address as a question instead of switching to it (#18). An address whose instance id
     /// differs from the Home Assistant the user chose before is ignored.
     public func offerHAAddress(_ instance: HADiscoveredInstance) {
-        guard homeBackend != .demo else { return }
         guard HAAddressPolicy.canOffer(
             instance,
             currentURL: serverURLString,
@@ -370,9 +291,9 @@ extension HomeStore {
         let matches: Bool = switch backend {
         case .homeAssistant: provider is HAWebSocketProvider
         case .xiaomiCloud: provider is MiCloudProvider
-        case .demo: provider is DemoHomeProvider
         }
         guard homeBackend != backend || !matches else { return }
+        isShowingMiRescan = false
         invalidateUndoContext()
 
         let previousBackend = homeBackend
@@ -393,32 +314,12 @@ extension HomeStore {
             self.provider = makeHAProvider(baseURLString: serverURLString, token: loadHACredentials())
         case .xiaomiCloud:
             self.provider = makeMiCloudProvider()
-        case .demo:
-            credentialIssue = nil
-            credentialsNeedReading = false
-            // Strictly offline: stop any LAN TV and update work started by the previous backend (#47).
-            if let lgClient = lgWebOSClient {
-                Task { await lgClient.stop() }
-            }
-            latestLGDevice = nil
-            updateTask?.cancel()
-            updateTask = nil
-            activeUpdateAttemptID = nil
-            if case .readyToRelaunch(let staged) = updateState {
-                updater.cleanupStagedApp(staged)
-            }
-            updateState = .idle
-            self.provider = DemoHomeProvider()
         }
         startListening()
-        // Leaving demo mode resumes the LAN TV link that demo stopped; `start()` no-ops when the
-        // config is disabled or has no host.
-        if previousBackend == .demo, backend != .demo, let lgClient = lgWebOSClient {
-            Task { await lgClient.start() }
-        }
     }
 
     public func completeMiLogin(_ session: MiSession) {
+        isShowingMiRescan = false
         invalidateUndoContext()
         let saved = MiSessionStore.save(session, defaults: userDefaults, vault: credentialVault)
         pendingMiSession = saved ? nil : session
@@ -456,6 +357,7 @@ extension HomeStore {
             return
         }
         activeMiSession = nil
+        isShowingMiRescan = false
         pendingMiSession = nil
         credentialIssue = nil
         lastSnapshotAt = nil
@@ -542,8 +444,6 @@ extension HomeStore {
 
     @discardableResult
     public func discoverHomeAssistantOnLAN(autoApplyIfDefault: Bool = false) async -> [HADiscoveredInstance] {
-        // Demo mode is strictly offline: no LAN discovery, no network probe (#47).
-        guard homeBackend != .demo else { return [] }
         isDiscoveringHA = true
         defer { isDiscoveringHA = false }
         let found = await HADiscovery.discoverOnLAN(currentURLHint: serverURLString)
@@ -572,90 +472,6 @@ extension HomeStore {
         return found
     }
 
-    public func updateLGWebOSConfig(_ newConfig: LGWebOSConfig) {
-        if newConfig.host != lgConfig.host || newConfig.isEnabled != lgConfig.isEnabled || newConfig.clientKey != lgConfig.clientKey {
-            invalidateUndoContext()
-        }
-        self.lgConfig = newConfig
-        if !newConfig.isEnabled || !newConfig.hasConfiguredHost {
-            latestLGDevice = nil
-            devices.removeAll { $0.id == LGWebOSProtocol.deviceId }
-        }
-        // Demo mode persists the preference but never connects to the LAN (#47).
-        guard homeBackend != .demo else {
-            showToast(
-                newConfig.isEnabled
-                    ? L10n.tr("演示模式下不会连接局域网电视", "Demo Mode does not connect to LAN TVs")
-                    : L10n.tr("已停用 LG 电视局域网直连", "Disabled LG TV LAN direct connection")
-            )
-            return
-        }
-        if let lgClient = lgWebOSClient {
-            Task {
-                await lgClient.updateConfig(newConfig)
-            }
-        } else {
-            startLGWebOSIfNeeded()
-        }
-        if newConfig.isEnabled {
-            showToast(
-                newConfig.hasConfiguredHost
-                    ? L10n.tr("已保存并重连 \(newConfig.name)", "Saved and reconnecting to \(newConfig.name)")
-                    : L10n.tr("请先填写或扫描电视局域网 IP", "Please enter or scan the TV LAN IP first"),
-                isError: !newConfig.hasConfiguredHost
-            )
-        } else {
-            showToast(L10n.tr("已停用 LG 电视局域网直连", "Disabled LG TV LAN direct connection"))
-        }
-    }
-
-    public func triggerLGWebOSPairing() {
-        guard homeBackend != .demo else {
-            showToast(L10n.tr("演示模式下不会连接局域网电视", "Demo Mode does not connect to LAN TVs"), isError: true)
-            return
-        }
-        guard lgConfig.hasConfiguredHost else {
-            showToast(L10n.tr("请先填写或扫描电视局域网 IP", "Please enter or scan the TV LAN IP first"), isError: true)
-            return
-        }
-        if lgWebOSClient == nil {
-            startLGWebOSIfNeeded()
-        }
-        guard let lgClient = lgWebOSClient else { return }
-        showToast(L10n.tr("已向电视发送配对请求，请在电视屏幕点击「接受」", "Pairing request sent; accept the prompt on your TV screen"))
-        Task {
-            await lgClient.triggerPairing()
-        }
-    }
-
-    /// Called only after Settings confirms discarding the saved TV identity.
-    public func resetLGWebOSTrustAndPair() {
-        guard homeBackend != .demo else {
-            showToast(L10n.tr("演示模式下不会连接局域网电视", "Demo Mode does not connect to LAN TVs"), isError: true)
-            return
-        }
-        guard lgConfig.hasConfiguredHost, let client = lgWebOSClient else { return }
-        let host = lgConfig.host
-        Task {
-            do {
-                try await client.resetTrustAndPair()
-                guard lgConfig.host == host else { return }
-                lgConfig.clientKey = ""
-                showToast(L10n.tr("旧电视身份已清除，请在电视上确认重新配对", "Saved TV identity cleared; confirm the new pairing on your TV"))
-            } catch {
-                showToast(error.localizedDescription, isError: true)
-            }
-        }
-    }
-
-    public func discoverLGWebOSTVs(hostHint: String? = nil) async -> [LGWebOSDiscoveredTV] {
-        // Demo mode is strictly offline: no LAN discovery (#47).
-        guard homeBackend != .demo else { return [] }
-        let hint = (hostHint ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveHint = hint.isEmpty ? lgConfig.host : hint
-        return await LGWebOSClient.discoverOnLAN(hostHint: effectiveHint)
-    }
-
     /// Switches the visible Mi Home; nil shows every home's devices.
     public func selectMiHome(_ id: String?) {
         guard selectedMiHomeId != id else { return }
@@ -673,9 +489,6 @@ extension HomeStore {
     public func refreshNow() {
         Task {
             await provider.refreshNow()
-            if homeBackend != .demo, lgConfig.isEnabled, lgConfig.hasConfiguredHost, let lgClient = lgWebOSClient {
-                await lgClient.start()
-            }
         }
     }
 }

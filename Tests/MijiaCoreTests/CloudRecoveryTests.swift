@@ -43,7 +43,7 @@ struct CloudResponseValidationTests {
         } catch {
             #expect(ConnectionIssue(error: error).recovery == .retrySync)
         }
-        #expect(ConnectionIssue(error: MiCloudError.sessionExpired).recovery == .signIn)
+        #expect(ConnectionIssue(error: MiCloudError.sessionExpired).recovery == .rescan)
         #expect(ConnectionIssue(error: CredentialStoreError.unavailable).recovery == .retryCredentials)
     }
 }
@@ -117,8 +117,37 @@ struct CloudRecoveryTests {
         let store = HomeStore(provider: provider, defaultsSuiteName: suite)
         store.homeBackend = .xiaomiCloud
         defer { store.eventTask?.cancel(); Task { await provider.shutdown() } }
-        #expect(await wait { store.connectionIssue?.recovery == .signIn })
+        #expect(await wait { store.connectionIssue?.recovery == .rescan })
+        await provider.refreshNow()
         try await Task.sleep(for: .milliseconds(150))
+        #expect(await api.discoveryCalls == 1)
+        #expect(store.miSessionExpiryState() == .expired)
+    }
+
+    @Test("Known expiry prevents cloud requests and scanning again restores the same account")
+    func datedExpiryAndRescan() async throws {
+        var expired = session
+        expired.expiresAt = .distantPast
+        let api = RecoveryAPI()
+        let suite = "test.cloud-dated-expiry.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        MiSessionStore.save(expired, defaults: defaults)
+        defaults.set(HomeBackend.xiaomiCloud.rawValue, forKey: "home_backend")
+        let store = HomeStore(defaultsSuiteName: suite, cloudAPIFactory: { _ in api })
+        defer { store.eventTask?.cancel(); store.shutdownCurrentProvider() }
+        #expect(await wait { store.connectionIssue?.recovery == .rescan })
+        #expect(store.menuBarSymbolName == "house.slash")
+        #expect(await api.discoveryCalls == 0)
+        store.isShowingMiRescan = true
+        var renewed = session
+        renewed.serviceToken = "renewed-fixture"
+        renewed.expiresAt = Date().addingTimeInterval(7 * 24 * 3600)
+        store.completeMiLogin(renewed)
+        #expect(store.isShowingMiRescan == false)
+        #expect(await wait { store.connectionStatus.isConnected })
+        #expect(store.miSessionExpiryState() == .valid)
+        #expect(MiSessionStore.load(defaults: defaults) == renewed)
         #expect(await api.discoveryCalls == 1)
     }
 

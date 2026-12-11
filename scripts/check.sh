@@ -50,11 +50,6 @@ if ! search_quiet 'defaultSeededToken = ""' Sources/MijiaCore/KeychainAndPrefs.s
     exit 1
 fi
 
-if ! search_quiet 'defaultHost = ""' Sources/MijiaCore/LGWebOSClient.swift; then
-    echo "❌ LGWebOSClient.swift 中的 defaultHost 必须为空字符串！"
-    exit 1
-fi
-
 if search_matches '10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}' Sources/ Tests/ || search_matches 'localhost:3425' Sources/; then
     echo "❌ 检测到硬编码的个人局域网 IP 或本机调试端口 (localhost:3425)，请移除！"
     exit 1

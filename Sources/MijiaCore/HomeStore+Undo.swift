@@ -209,18 +209,10 @@ extension HomeStore {
         case .vacuum(var s):
             s.status = "returning"
             return (.vacuumAction(entityId: s.entityId, action: .returnToBase), .vacuumAction(entityId: s.entityId, action: .start), .vacuum(s))
-        case .tv(var s):
-            guard LGWebOSProtocol.isLGEntity(s.mediaEntityId) else { return nil }
-            s.state = "standby"
-            return (
-                .setSwitch(entityId: LGWebOSProtocol.powerEntityId, isOn: false),
-                .setSwitch(entityId: LGWebOSProtocol.powerEntityId, isOn: true),
-                .tv(s)
-            )
         case .camera(var s):
             s.isOn = false
             return (.setSwitch(entityId: s.entityId, isOn: false), .setSwitch(entityId: s.entityId, isOn: true), .camera(s))
-        case .speaker, .fridge, .sensor:
+        case .speaker, .fridge, .sensor, .tv:
             return nil
         }
     }
@@ -292,8 +284,6 @@ extension HomeStore {
         self.undoBanner = banner
         lastActionUndo = (title, restoreCommands, Date())
         undoTimerTask?.cancel()
-        // `duration` overrides the panel's 10/15 s rule for automation, which usually fires while
-        // the panel is closed (#59).
         let seconds = duration ?? Self.undoBannerSeconds(forDeviceCount: deviceCount)
         undoTimerTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(seconds))

@@ -71,8 +71,8 @@ struct IntentOperationsV2Tests {
         for _ in 0..<50 where store.devices.isEmpty {
             try await Task.sleep(for: .milliseconds(10))
         }
-        _ = await store.runAutomation(intents: [.init(targetId: Self.fan.id, operation: .fanSpeed("high"))], title: "风扇调到高档")
-        _ = await store.runAutomation(intents: [.init(targetId: Self.fan.id, operation: .oscillation(true))], title: "风扇摇头")
+        _ = await store.executeIntentPlan(IntentPlan(intents: [.init(targetId: Self.fan.id, operation: .fanSpeed("high"))], reply: "风扇调到高档"))
+        _ = await store.executeIntentPlan(IntentPlan(intents: [.init(targetId: Self.fan.id, operation: .oscillation(true))], reply: "风扇摇头"))
         let sent = await provider.executedCommands
         #expect(sent.contains(.setFanPresetMode(entityId: "fan.living", presetMode: "Level3")))
         #expect(sent.contains(.setFanOscillating(entityId: "fan.living", oscillating: true)))

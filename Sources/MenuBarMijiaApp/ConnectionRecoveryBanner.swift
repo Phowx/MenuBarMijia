@@ -4,17 +4,19 @@ import MijiaCore
 /// Long causes and recovery controls remain inside the scrollable area, including at minimum width.
 struct ConnectionRecoveryBanner: View {
     let issue: ConnectionIssue
+    var title: String?
     var showsCachedState = false
     var lastUpdate: Date?
     let retry: () -> Void
     var openConnection: (() -> Void)?
+    var rescan: (() -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Label(
-                issue.recovery == .retryCredentials
+                title ?? (issue.recovery == .retryCredentials
                     ? L10n.tr("登录凭据需要处理", "Credentials need attention")
-                    : L10n.tr("连接异常", "Connection issue"),
+                    : L10n.tr("连接异常", "Connection issue")),
                 systemImage: "exclamationmark.triangle.fill"
             )
             .font(.system(size: DesignTokens.TypeSize.caption, weight: .semibold))
@@ -37,7 +39,10 @@ struct ConnectionRecoveryBanner: View {
             }
 
             HStack(spacing: 8) {
-                if issue.recovery != .signIn {
+                if let rescan {
+                    Button(L10n.tr("重新扫码", "Rescan QR"), action: rescan)
+                        .buttonStyle(PillActionButtonStyle(isSelected: true, tintColor: .accentColor))
+                } else if !issue.recovery.requiresSignIn {
                     Button(issue.recovery == .retryCredentials
                            ? L10n.tr("重试凭据", "Retry Credentials")
                            : L10n.tr("重试同步", "Retry Sync"), action: retry)

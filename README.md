@@ -12,22 +12,22 @@ macOS 14+ · Swift 6 · Apple Silicon & Intel · MIT
   <img src="docs/assets/personal/panel.png" width="376" alt="The current macOS panel with device cards, search, Settings, Quit and a resize grip">
 </p>
 
-*Current interface shown with built-in demo devices.*
+*Panel shown with test device data.*
 
 This fork is maintained for personal macOS use. Speech input, natural-language commands, AI services, GrokBall, recommendations and habit learning have been removed. The separate Windows implementation and historical documentation remain in the repository; they do not describe the scope of this macOS build.
 
 ## Features
 
-- Switch between Xiaomi Cloud QR login, your own Home Assistant and an offline demo.
+- Switch between Xiaomi Cloud QR sign-in and your own Home Assistant.
 - Rooms, favorites, groups, device aliases, ordering and adjustable card sizes. Resize the panel from its edges or bottom-right grip; width and height are remembered.
 - Device controls, scenes, quick actions, All Off and button-based undo.
+- Generic Home Assistant switches appear as on/off lights. In layout editing mode, use the card's top-right icon to choose Fan, Switch, or Outlet.
 - Name, room, full-pinyin and pinyin-initial search; unmatched sentences never execute commands.
 - Temperature/humidity history, energy statistics and device notifications.
-- Mac lock/wake and external-display automation rules.
 - Typed Shortcuts actions for device toggling, scenes and climate queries.
 - Confirmed external actions through `menumijia://toggle?device=<id>` and `menumijia://scene?name=<name>`; the former `ask` route is rejected.
 
-Device capabilities depend on the model and backend. Xiaomi Cloud requires internet access and periodic QR sign-in; general miIO LAN control is not implemented. The two live backends are selected individually, not merged.
+Device capabilities depend on the model and backend. Xiaomi Cloud requires internet access and periodic QR sign-in. If Xiaomi supplies an expiry date, the panel warns 3 days ahead. You can scan again from the panel. The two backends are used one at a time. General miIO LAN control is unavailable.
 
 <details>
 <summary>A wider panel with the same device controls</summary>
@@ -41,6 +41,8 @@ Device capabilities depend on the model and backend. Xiaomi Cloud requires inter
 `⌥M` toggles the panel (customizable). Type or press `⌘F` to search; use `↑`/`↓` to select, Return/Space to toggle, arrow keys for details, Tab to change rooms and Esc to back out. Holding the status item or shortcut does not record audio.
 
 ## Upgrading
+
+The personal build now uses two backends. A previous Demo selection moves to a saved Xiaomi account or Home Assistant setup. Built-in automation rules and direct LG webOS control are retired.
 
 Old language-created timers are never scheduled or replayed. Their original data remains available in Settings until explicitly cleared, including unreadable archives. Retired assistant preferences and API keys are removed without deleting device credentials, the shared Keychain vault or layout preferences.
 
@@ -70,7 +72,7 @@ This personal build has no update-check UI or background release checks. Rebuild
 
 ## Layout
 
-- `Sources/MenuBarMijiaApp`: SwiftUI/AppKit UI, hotkeys, notifications and Mac automation.
+- `Sources/MenuBarMijiaApp`: SwiftUI/AppKit UI, hotkeys and notifications.
 - `Sources/MijiaCore`: devices, providers, structured action execution, undo, history and credentials.
 - `Tests`: core, native interaction and snapshot tests; shared device fixtures.
 - `windows`: the independent Windows implementation, unchanged by this macOS-only reduction.

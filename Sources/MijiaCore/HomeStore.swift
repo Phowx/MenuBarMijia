@@ -61,6 +61,7 @@ public final class HomeStore {
     public var focusedDeviceId: String? = nil
     public var isOptionKeyPressed: Bool = false
     public var isShowingSettings: Bool = false
+    public var isShowingMiRescan = false
 
     let userDefaults: UserDefaults
 
@@ -212,9 +213,6 @@ public final class HomeStore {
     var updateTask: Task<Void, Never>?
     var activeUpdateAttemptID: UUID?
 
-    public var lgConfig: LGWebOSConfig {
-        didSet { lgConfig.save(to: userDefaults) }
-    }
 
     public internal(set) var discoveredHAInstances: [HADiscoveredInstance] = []
     /// Another Home Assistant address found after disconnects; only used if the user taps 切换 (#18).
@@ -224,9 +222,7 @@ public final class HomeStore {
 
     var provider: any HomeProvider
     var controlContextID = UUID()
-    var lgWebOSClient: LGWebOSClient?
     let isTestEnvironment: Bool
-    var latestLGDevice: SmartDevice?
     var eventTask: Task<Void, Never>?
     /// Panel open, Mac awake, Low Power Mode; the provider paces polling with it (#26).
     public internal(set) var pollingContext = PollingContext()
@@ -295,14 +291,18 @@ public final class HomeStore {
 
         let savedURL = ud.string(forKey: "ha_server_url") ?? KeychainHelper.defaultNASURL
         self.serverURLString = savedURL
-        let initialBackend = ud.string(forKey: "home_backend").flatMap(HomeBackend.init(rawValue:)) ?? .homeAssistant
+        let storedBackend = ud.string(forKey: "home_backend")
+        let wasDemo = storedBackend == "demo"
+        let initialBackend = HomeBackend(rawValue: storedBackend ?? "")
+            ?? (wasDemo && initialMiSession != nil ? .xiaomiCloud : .homeAssistant)
+        if wasDemo { ud.set(initialBackend.rawValue, forKey: "home_backend") }
         self.homeBackend = initialBackend
         self.miSessionMaskedUserId = initialMiSession?.maskedUserId
         self.miSessionScopeIdentifier = initialMiSession?.historyScopeIdentifier
         self.selectedMiHomeId = ud.string(forKey: MiCloudProvider.selectedHomeKey)
-        self.lgConfig = LGWebOSConfig.load(from: ud)
         self.homeName = ud.string(forKey: "home_name") ?? KeychainHelper.localizedDefaultHomeName
-        self.hasCompletedOnboarding = ud.bool(forKey: "has_completed_onboarding")
+        self.hasCompletedOnboarding = !wasDemo && ud.bool(forKey: "has_completed_onboarding")
+        if wasDemo { ud.removeObject(forKey: "has_completed_onboarding") }
         self.hideOfflineDevices = ud.bool(forKey: "hide_offline_devices")
         self.enableGlobalHotkey = boolOrDefaultTrue("enable_global_hotkey")
         self.enableSafetyAlerts = boolOrDefaultTrue("enable_safety_alerts")
@@ -355,8 +355,6 @@ public final class HomeStore {
             self.provider = MiCloudProvider(sessionLoader: {
                 try MiSessionStore.loadChecked(defaults: sessionDefaults, vault: credentialVault)
             }, apiFactory: cloudAPIFactory)
-        } else if initialBackend == .demo {
-            self.provider = DemoHomeProvider()
         } else {
             self.provider = HAWebSocketProvider(baseURLString: savedURL, token: initialHAToken)
         }
@@ -368,9 +366,7 @@ public final class HomeStore {
         retiredTimerData = userDefaults.data(forKey: RetiredAssistantData.timerStorageKey)
         RetiredAssistantData.cleanPreferences(in: ud)
         if !isTestEnvironment { RetiredAssistantData.cleanCredentials() }
-        // Demo mode is strictly offline: no LAN discovery, no LG connection (#47).
-        if provider == nil, initialBackend != .demo {
-            startLGWebOSIfNeeded()
+        if provider == nil, !wasDemo {
             Task { [weak self] in
                 _ = await self?.discoverHomeAssistantOnLAN(autoApplyIfDefault: true)
             }
@@ -411,11 +407,7 @@ public final class HomeStore {
     // MARK: - Command Execution & Optimistic Locks
 
     func executeDeviceCommand(_ command: DeviceCommand) async throws {
-        if LGWebOSProtocol.isLGEntity(command.targetEntityId), let lgClient = lgWebOSClient {
-            try await lgClient.execute(command)
-        } else {
-            try await provider.execute(command)
-        }
+        try await provider.execute(command)
     }
 
     func lockOptimistic(_ deviceId: String, duration: Duration) {

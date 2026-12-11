@@ -61,15 +61,19 @@ public struct ControlCenterPanel: View {
     public var body: some View {
         let _ = (store.effectiveLanguage, store.selectedRoomId, store.rooms.count)
         ZStack(alignment: .bottom) {
-            if store.shouldShowOnboarding {
-                OnboardingGuideView(store: store)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
-            } else {
-                mainDashboard
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
+            Group {
+                if store.shouldShowOnboarding {
+                    OnboardingGuideView(store: store)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                } else {
+                    mainDashboard
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                }
             }
+            .disabled(store.isShowingMiRescan)
+            .accessibilityHidden(store.isShowingMiRescan)
 
             overlayNotifications
 
@@ -119,6 +123,11 @@ public struct ControlCenterPanel: View {
                 .padding(2)
                 .accessibilityLabel(L10n.tr("调整面板大小", "Resize Panel"))
         }
+        .overlay {
+            if store.isShowingMiRescan, store.homeBackend == .xiaomiCloud {
+                miRescanOverlay
+            }
+        }
         .onChange(of: store.lastActionAt) { _, date in
             UndoAvailabilityTracker.shared.syncAction(at: date)
         }
@@ -144,6 +153,7 @@ public struct ControlCenterPanel: View {
         // The panel tree survives a close, so a half-typed query would come back on the next open.
         .onReceive(NotificationCenter.default.publisher(for: MenuBarPanelController.didHideNotification)) { _ in
             isPresented = false
+            store.isShowingMiRescan = false
             search.end()
             isSearchFieldFocused = false
         }
@@ -199,7 +209,12 @@ public struct ControlCenterPanel: View {
                     )
 
                     VStack(alignment: .leading, spacing: 11) {
-                        if let issue = store.visibleConnectionIssue {
+                        if store.homeBackend == .xiaomiCloud {
+                            TimelineView(.periodic(from: .now, by: 60)) { context in
+                                miSessionNotice(at: context.date)
+                            }
+                        }
+                        if let issue = store.visibleConnectionIssue, issue.recovery != .rescan {
                             ConnectionRecoveryBanner(
                                 issue: issue,
                                 showsCachedState: !store.connectionStatus.isConnected && !store.devices.isEmpty,
@@ -265,6 +280,55 @@ public struct ControlCenterPanel: View {
                 .padding(.horizontal, 14)
                 .padding(.top, 9)
                 .padding(.bottom, 19)
+        }
+    }
+
+    @ViewBuilder
+    private func miSessionNotice(at now: Date) -> some View {
+        switch store.miSessionExpiryState(at: now) {
+        case .valid:
+            EmptyView()
+        case .expiringSoon(let expiresAt):
+            let deadline = expiresAt.formatted(date: .abbreviated, time: .shortened)
+            ConnectionRecoveryBanner(
+                issue: ConnectionIssue(message: L10n.tr(
+                    "米家授权将于 \(deadline) 到期。可提前扫码，避免控制中断。",
+                    "Xiaomi Home sign-in expires on \(deadline). Scan again to keep control available."
+                ), recovery: .rescan),
+                title: L10n.tr("米家授权即将到期", "Xiaomi Home sign-in expires soon"),
+                retry: {},
+                rescan: openMiRescan
+            )
+        case .expired:
+            ConnectionRecoveryBanner(
+                issue: ConnectionIssue(message: MiCloudError.sessionExpired.localizedDescription, recovery: .rescan),
+                title: L10n.tr("米家授权已过期", "Xiaomi Home sign-in expired"),
+                showsCachedState: !store.devices.isEmpty,
+                lastUpdate: store.lastSnapshotAt,
+                retry: {},
+                rescan: openMiRescan
+            )
+        }
+    }
+
+    private func openMiRescan() {
+        search.end()
+        isSearchFieldFocused = false
+        store.isShowingMiRescan = true
+    }
+
+    private var miRescanOverlay: some View {
+        ZStack {
+            Color.black.opacity(0.3).contentShape(Rectangle())
+                .onTapGesture { store.isShowingMiRescan = false }
+                .accessibilityHidden(true)
+            MiRescanCard(region: store.miSessionRegion, onCancel: {
+                store.isShowingMiRescan = false
+            }, onComplete: { session in
+                guard store.isShowingMiRescan, store.homeBackend == .xiaomiCloud else { return }
+                store.completeMiLogin(session)
+            })
+            .padding(16)
         }
     }
 
@@ -983,22 +1047,7 @@ public struct ControlCenterPanel: View {
                     )
 
                 VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: 6) {
-                        homeTitle
-
-                        if store.homeBackend == .demo {
-                            Text(L10n.tr("演示预览", "Demo"))
-                                .font(.system(size: DesignTokens.TypeSize.micro, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1.5)
-                                .background(Color.primary.opacity(0.07), in: Capsule(style: .continuous))
-                                .panelHelp(L10n.tr(
-                                    "正在使用内置虚拟设备，完全离线，不联网。可在设置里切回真实账号。",
-                                    "Using built-in virtual devices, fully offline. Switch back to a real account in Settings."
-                                ))
-                        }
-                    }
+                    homeTitle
 
                     Text(statusSummaryText)
                         .font(.system(size: DesignTokens.TypeSize.caption, weight: .medium))
@@ -1393,7 +1442,9 @@ public struct ControlCenterPanel: View {
                 .foregroundStyle(.secondary)
             if case .disconnected = store.connectionStatus {
                 Text(
-                    store.visibleConnectionIssue?.recovery == .signIn
+                    store.connectionIssue?.recovery == .rescan
+                        ? L10n.tr("请在面板中重新扫码", "Scan again from the panel")
+                        : store.visibleConnectionIssue?.recovery == .signIn
                         ? L10n.tr("请在连接设置中扫码登录", "Sign in from Connection Settings")
                         : L10n.tr("暂时无法同步设备", "Device sync is unavailable")
                 )
@@ -1633,6 +1684,7 @@ public struct ControlCenterPanel: View {
     }
 
     private var statusDotColor: Color {
+        if store.miSessionExpiryState() == .expired { return .red }
         switch store.connectionStatus {
         case .connected: return .green
         case .connecting: return .orange
@@ -1641,11 +1693,11 @@ public struct ControlCenterPanel: View {
     }
 
     private var statusFooterLabel: String {
+        if store.miSessionExpiryState() == .expired {
+            return L10n.tr("米家授权已过期", "Xiaomi Home sign-in expired")
+        }
         switch store.connectionStatus {
         case .connected:
-            if store.homeBackend == .demo {
-                return L10n.tr("虚拟设备，离线运行", "Virtual devices, offline")
-            }
             if store.homeBackend == .xiaomiCloud {
                 return L10n.tr("\(store.serverHostSummary)，Miot 直连", "\(store.serverHostSummary), MIoT Direct")
             }

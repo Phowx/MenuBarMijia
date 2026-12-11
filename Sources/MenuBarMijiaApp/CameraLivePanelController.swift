@@ -280,7 +280,7 @@ public final class CameraLivePanelController: NSObject, NSWindowDelegate {
                     self.startLiveVideo(url: url, mjpegFallback: fallback)
                 case .mjpeg(let url):
                     self.startMJPEGStream(url: url)
-                case .hls, .demo:
+                case .hls:
                     break
                 }
             } catch {
@@ -628,7 +628,6 @@ struct CameraHLSPlayerView: NSViewRepresentable {
 struct CameraLivePanelView: View {
     @Bindable var controller: CameraLivePanelController
     let store: HomeStore
-    @State private var demoTick: Int = 0
 
     private var device: SmartDevice? {
         controller.currentDevice
@@ -877,8 +876,6 @@ struct CameraLivePanelView: View {
                             .foregroundStyle(.white.opacity(0.75))
                     }
                 }
-            case .demo:
-                demoLiveCanvas
             }
         } else if let err = controller.errorMessage {
             VStack(spacing: 10) {
@@ -912,78 +909,6 @@ struct CameraLivePanelView: View {
         }
     }
 
-    private var demoLiveCanvas: some View {
-        let isNight = cameraSpec?.nightShot?.lowercased() == "on"
-        return ZStack {
-            LinearGradient(
-                colors: isNight
-                    ? [Color(red: 0.04, green: 0.14, blue: 0.10), Color(red: 0.02, green: 0.08, blue: 0.06)]
-                    : [Color(red: 0.09, green: 0.16, blue: 0.28), Color(red: 0.05, green: 0.09, blue: 0.17)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-
-            // Stylized room/crib silhouette & live scanline pulse
-            VStack(spacing: 14) {
-                HStack {
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(Color.green)
-                            .frame(width: 6, height: 6)
-                        Text(isNight ? "LIVE · IR NIGHT 2K" : "LIVE · 2K HDR · 25fps")
-                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.92))
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3.5)
-                    .background(Capsule().fill(Color.black.opacity(0.45)))
-
-                    Spacer()
-
-                    Text(Self.timestampString(tick: demoTick))
-                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.85))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3.5)
-                        .background(Capsule().fill(Color.black.opacity(0.45)))
-                }
-
-                Spacer()
-
-                VStack(spacing: 8) {
-                    Image(systemName: isNight ? "moon.stars.fill" : "video.fill")
-                        .font(.system(size: 36, weight: .medium))
-                        .foregroundStyle(isNight ? Color.green.opacity(0.85) : Color.cyan.opacity(0.85))
-
-                    Text(
-                        L10n.tr(
-                            "\(device?.name ?? "客厅摄像机") · 实时看护小窗预览",
-                            "\(device?.name ?? "Living Room Camera") · Live Floating Monitor"
-                        )
-                    )
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white)
-
-                    Text(
-                        cameraSpec?.isMotionDetectionOn == true
-                            ? L10n.tr("AI 移动与看护侦测中 · 画面正常", "AI Motion & Baby Watch Active · Clear")
-                            : L10n.tr("实时画面流已就绪 · 支持跨桌面全屏置顶", "Live feed active · Pinned above full-screen apps")
-                    )
-                    .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.70))
-                }
-
-                Spacer()
-            }
-            .padding(14)
-        }
-        .task {
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
-                demoTick &+= 1
-            }
-        }
-    }
 
     private func bottomControlsBar(spec: CameraSpec) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -1061,10 +986,4 @@ struct CameraLivePanelView: View {
         return .orange
     }
 
-    private static func timestampString(tick: Int) -> String {
-        let _ = tick
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        return formatter.string(from: Date())
-    }
 }

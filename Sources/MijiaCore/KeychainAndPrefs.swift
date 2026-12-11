@@ -110,11 +110,6 @@ public enum KeychainHelper {
         // Only the app's own domain ever held these keys; a test suite must never write production accounts.
         guard defaults === UserDefaults.standard else { return }
         migratePlaintextSecret(defaults: defaults, plaintextKey: legacyPlaintextTokenKey, account: account)
-        migratePlaintextSecret(
-            defaults: defaults,
-            plaintextKey: LGWebOSConfig.clientKeyDefaultsKey,
-            account: LGWebOSConfig.clientKeyAccount
-        )
         migratePlaintextSession(defaults: defaults)
     }
 
