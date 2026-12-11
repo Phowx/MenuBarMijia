@@ -3,6 +3,142 @@ import Testing
 @testable import MijiaCore
 
 struct HADeviceDiscoveryTests {
+    @Test("Generic HA relays are on/off lights even when their device reports board temperature", arguments: [true, false])
+    func switchAsLight(registered: Bool) throws {
+        let load = "switch.hallway"
+        let statusLED = "switch.hallway_status_led"
+        let sensor = "sensor.board_temperature"
+        let home = DeviceSynthesizer.synthesize(
+            areas: [],
+            devices: registered ? [HADeviceEntry(id: "wall", name: "Hallway")] : [],
+            entities: registered ? [statusLED, load, sensor].map { HAEntityEntry(entity_id: $0, device_id: "wall") } : [],
+            states: registered ? [
+                load: HAEntityState(entityId: load, state: "off"),
+                statusLED: HAEntityState(entityId: statusLED, state: "on"),
+                sensor: HAEntityState(entityId: sensor, state: "35", attributes: ["device_class": .string("temperature")])
+            ] : [load: HAEntityState(entityId: load, state: "off")]
+        )
+
+        #expect(home.devices.count == 1)
+        #expect(home.environmentReadings.isEmpty)
+        let device = try #require(home.devices.first)
+        #expect(device.id == (registered ? "wall" : load))
+        #expect(device.isPrimaryToggleable)
+        #expect(!device.hasDetailDrawer)
+        guard case .light(let spec) = device.kind else {
+            Issue.record("Expected an on/off light from the primary switch")
+            return
+        }
+        #expect(spec.entityId == load)
+        #expect(!spec.isOn)
+
+        for isOn in [true, false] {
+            let call = HAWebSocketProvider.mapCommandToService(.setLightPower(entityId: spec.entityId, isOn: isOn))
+            #expect(call.domain == "switch")
+            #expect(call.service == (isOn ? "turn_on" : "turn_off"))
+            #expect(call.payload["entity_id"] as? String == load)
+        }
+    }
+
+    @Test("A wall panel exposes separate HA relay cards while preserving the primary card ID")
+    @MainActor
+    func multiChannelSwitchPanel() async throws {
+        let first = "switch.wall_on_1"
+        let second = "switch.wall_channel_2"
+        let third = "switch.wall_channel_3"
+        let excluded = [
+            HAEntityEntry(entity_id: "switch.wall_status_led", device_id: "wall"),
+            HAEntityEntry(entity_id: "switch.wall_lock", device_id: "wall", entity_category: "config"),
+            HAEntityEntry(entity_id: "switch.wall_hidden", device_id: "wall", hidden_by: "user"),
+            HAEntityEntry(entity_id: "switch.wall_disabled", device_id: "wall", disabled_by: "user"),
+        ]
+        var states = Dictionary(uniqueKeysWithValues: excluded.map {
+            ($0.entity_id, HAEntityState(entityId: $0.entity_id, state: "on"))
+        })
+        states[first] = HAEntityState(entityId: first, state: "on")
+        states[second] = HAEntityState(entityId: second, state: "off", attributes: ["friendly_name": .string("Dining light")])
+        states[third] = HAEntityState(entityId: third, state: "unavailable")
+
+        let home = DeviceSynthesizer.synthesize(
+            areas: [HAAreaEntry(area_id: "hall", name: "Hall"), HAAreaEntry(area_id: "dining", name: "Dining")],
+            devices: [HADeviceEntry(id: "wall", area_id: "hall", name: "Wall panel")],
+            entities: [
+                HAEntityEntry(entity_id: second, device_id: "wall", area_id: "dining"),
+                HAEntityEntry(entity_id: first, device_id: "wall", name: "Hall light"),
+                HAEntityEntry(entity_id: third, device_id: "wall", original_name: "Porch light"),
+            ] + excluded,
+            states: states
+        )
+
+        #expect(Set(home.devices.map(\.id)) == ["wall", second, third])
+        let main = try #require(home.devices.first { $0.id == "wall" })
+        let secondary = try #require(home.devices.first { $0.id == second })
+        let offline = try #require(home.devices.first { $0.id == third })
+        #expect(main.name == "Hall light")
+        #expect(main.roomId == "hall")
+        #expect(main.isActiveOn)
+        #expect(secondary.name == "Dining light")
+        #expect(secondary.roomId == "dining")
+        #expect(!secondary.isActiveOn)
+        #expect(offline.name == "Porch light")
+        #expect(!offline.isOnline)
+
+        let suite = "test.ha-multi-channel-relays.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let provider = MockHomeProvider(snapshot: home)
+        let store = HomeStore(provider: provider, defaultsSuiteName: suite)
+        try await store.waitForInitialSnapshot()
+        store.setHASwitchType(.fan, for: secondary.id)
+        #expect(store.haSwitchType(for: main) == .light)
+        #expect(store.haSwitchType(for: secondary) == .fan)
+
+        let toggleMain = try #require(store.togglePrimary(main))
+        #expect(await toggleMain.value)
+        let toggleSecondary = try #require(store.togglePrimary(secondary))
+        #expect(await toggleSecondary.value)
+        #expect(await provider.executedCommands == [
+            .setLightPower(entityId: first, isOn: false),
+            .setLightPower(entityId: second, isOn: true),
+        ])
+    }
+
+    @Test("An HA switch's selected type is saved per server and retains its original control")
+    @MainActor
+    func switchTypePreference() async throws {
+        let entityID = "switch.room_relay"
+        let device = SmartDevice(
+            id: "relay", name: "Relay", roomId: "room", roomName: "Room",
+            model: "", isOnline: true, kind: .light(LightSpec(entityId: entityID, isOn: true))
+        )
+        let suite = "test.ha-switch-types.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let snapshot = SynthesizedHome(devices: [device])
+        let provider = MockHomeProvider(snapshot: snapshot)
+        let store = HomeStore(provider: provider, defaultsSuiteName: suite)
+        try await store.waitForInitialSnapshot()
+
+        #expect(store.haSwitchType(for: device) == .light)
+        store.setHASwitchType(.fan, for: device.id)
+        store.executeQuickAction(.lightsOff)
+        #expect(store.devices.first?.isActiveOn == true)
+        #expect(await provider.executedCommands.isEmpty)
+
+        let reloaded = HomeStore(provider: MockHomeProvider(snapshot: snapshot), defaultsSuiteName: suite)
+        #expect(reloaded.haSwitchType(for: device) == .fan)
+        reloaded.serverURLString = "https://other.example.test"
+        #expect(reloaded.haSwitchType(for: device) == .light)
+
+        store.setHASwitchType(.outlet, for: device.id)
+        #expect(store.allOffTargets.isEmpty)
+        store.setJoinsAllOff(true, deviceId: device.id)
+        #expect(store.allOffTargets.map(\.id) == [device.id])
+        let toggle = try #require(store.togglePrimary(device))
+        #expect(await toggle.value)
+        #expect(await provider.executedCommands == [.setLightPower(entityId: entityID, isOn: false)])
+        store.setHASwitchType(.light, for: device.id)
+        #expect(store.haSwitchType(for: device) == .light)
+    }
+
     @Test("A thermometer's auxiliary switch does not replace its environment readings")
     func thermometerWithAuxiliarySwitch() throws {
         let home = DeviceSynthesizer.synthesize(

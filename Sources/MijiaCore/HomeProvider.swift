@@ -380,7 +380,8 @@ public actor HAWebSocketProvider: HomeProvider {
     public static func mapCommandToService(_ command: DeviceCommand) -> (domain: String, service: String, payload: [String: Any]) {
         switch command {
         case .setLightPower(let eid, let isOn):
-            return ("light", isOn ? "turn_on" : "turn_off", ["entity_id": eid])
+            let domain = eid.hasPrefix("switch.") ? "switch" : "light"
+            return (domain, isOn ? "turn_on" : "turn_off", ["entity_id": eid])
 
         case .setLightBrightness(let eid, let pct):
             return ("light", "turn_on", [

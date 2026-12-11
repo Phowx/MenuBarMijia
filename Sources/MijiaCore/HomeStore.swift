@@ -102,6 +102,8 @@ public final class HomeStore {
         didSet { userDefaults.set(allOffOverrides, forKey: "all_off_overrides") }
     }
 
+    var haSwitchTypes: [String: String]
+
     public var menuBarDisplayMode: MenuBarDisplayMode {
         didSet { userDefaults.set(menuBarDisplayMode.rawValue, forKey: "menubar_display_mode") }
     }
@@ -335,6 +337,7 @@ public final class HomeStore {
             self.hiddenDeviceIds = []
         }
         self.allOffOverrides = ud.dictionary(forKey: "all_off_overrides") as? [String: Bool] ?? [:]
+        self.haSwitchTypes = ud.dictionary(forKey: Self.haSwitchTypesKey) as? [String: String] ?? [:]
 
         let haTokenResult = Result { try KeychainHelper.loadTokenChecked(defaults: ud, vault: credentialVault) }
         let initialHAToken = (try? haTokenResult.get()) ?? ""

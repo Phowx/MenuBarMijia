@@ -41,6 +41,7 @@ extension HomeStore {
         case .lightsOff:
             for idx in devices.indices where devices[idx].isOnline {
                 guard case .light(var s) = devices[idx].kind, s.isOn else { continue }
+                if let type = haSwitchType(for: devices[idx]), type != .light { continue }
                 let deviceId = devices[idx].id
                 affectedDeviceIds.insert(deviceId)
                 lockOptimistic(deviceId, duration: .seconds(3.0))
@@ -51,19 +52,16 @@ extension HomeStore {
             }
 
         case .softNightLight:
-            var targetIndices = devices.indices.filter { idx in
+            let adjustableLights = devices.indices.filter { idx in
                 guard devices[idx].isOnline, case .light(let s) = devices[idx].kind else { return false }
-                return s.isOn
+                return !s.isOnOffOnly
             }
+            var targetIndices = adjustableLights.filter { devices[$0].isActiveOn }
             if targetIndices.isEmpty {
-                let isOnlineLight = { (dev: SmartDevice) -> Bool in
-                    if dev.isOnline, case .light = dev.kind { return true }
-                    return false
-                }
                 // Prefer the light the user last switched on by hand; otherwise the first light (#36).
                 let fallbackIdx = lastManuallyUsedLightId.flatMap { lastLightId in
-                    devices.indices.first(where: { isOnlineLight(devices[$0]) && devices[$0].id == lastLightId })
-                } ?? devices.indices.first(where: { isOnlineLight(devices[$0]) })
+                    adjustableLights.first(where: { devices[$0].id == lastLightId })
+                } ?? adjustableLights.first
                 if let fallbackIdx {
                     targetIndices = [fallbackIdx]
                     if lastManuallyUsedLightId == nil {
@@ -163,12 +161,16 @@ extension HomeStore {
     }
 
     public func joinsAllOff(_ device: SmartDevice) -> Bool {
-        allOffOverrides[device.id] ?? Self.joinsAllOffByDefault(device)
+        allOffOverrides[device.id] ?? defaultAllOffParticipation(for: device)
     }
 
     public func setJoinsAllOff(_ joins: Bool, deviceId: String) {
         guard let device = devices.first(where: { $0.id == deviceId }) else { return }
-        allOffOverrides[deviceId] = joins == Self.joinsAllOffByDefault(device) ? nil : joins
+        allOffOverrides[deviceId] = joins == defaultAllOffParticipation(for: device) ? nil : joins
+    }
+
+    private func defaultAllOffParticipation(for device: SmartDevice) -> Bool {
+        haSwitchType(for: device) != .outlet && Self.joinsAllOffByDefault(device)
     }
 
     /// What 全关 turns off: devices on screen right now (current room, not hidden) that are on,

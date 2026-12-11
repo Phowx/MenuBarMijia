@@ -113,7 +113,7 @@ extension HomeStore {
 
     public func setLightBrightness(_ deviceId: String, percent: Int) {
         guard let idx = devices.firstIndex(where: { $0.id == deviceId }),
-              case .light(var s) = devices[idx].kind else { return }
+              case .light(var s) = devices[idx].kind, !s.isOnOffOnly else { return }
         let previous = devices[idx]
         s.isOn = percent > 0
         s.brightnessPercent = percent
@@ -130,7 +130,7 @@ extension HomeStore {
 
     public func setLightColorTemp(_ deviceId: String, kelvin: Int) {
         guard let idx = devices.firstIndex(where: { $0.id == deviceId }),
-              case .light(var s) = devices[idx].kind else { return }
+              case .light(var s) = devices[idx].kind, !s.isOnOffOnly else { return }
         let previous = devices[idx]
         s.isOn = true
         s.colorTempKelvin = kelvin
@@ -148,7 +148,7 @@ extension HomeStore {
 
     public func setLightEffect(_ deviceId: String, effect: String) {
         guard let idx = devices.firstIndex(where: { $0.id == deviceId }),
-              case .light(var s) = devices[idx].kind else { return }
+              case .light(var s) = devices[idx].kind, !s.isOnOffOnly else { return }
         let previous = devices[idx]
         s.isOn = true
         s.currentEffect = effect

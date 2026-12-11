@@ -3,7 +3,7 @@ import Foundation
 import SwiftUI
 import AppKit
 import SnapshotTesting
-import MijiaCore
+@testable import MijiaCore
 @testable import MenuBarMijiaApp
 
 /// UI snapshots for the menu-bar panel and the five device-card families (#46).
@@ -322,6 +322,44 @@ struct SnapshotTests {
                 )
             }
         }
+    }
+
+    @Test("Editing keeps the type selector visible on compact relay cards")
+    func switchTypeEditorSnapshot() async throws {
+        let fixture = try await SnapshotFixture()
+        defer { fixture.restore() }
+        let devices = HASwitchType.allCases.map { type in
+            SmartDevice(
+                id: type.rawValue, name: type.title, roomId: "room", roomName: "Room",
+                model: "", isOnline: true,
+                kind: .light(LightSpec(entityId: "switch.\(type.rawValue)", isOn: true))
+            )
+        }
+        // Use the same Store and ViewModifier as the dashboard edit mode.
+        fixture.store.devices = devices
+        for (type, device) in zip(HASwitchType.allCases, devices) {
+            fixture.store.setHASwitchType(type, for: device.id)
+            #expect(NSImage(systemSymbolName: type.symbol(isOn: false), accessibilityDescription: nil) != nil)
+            #expect(NSImage(systemSymbolName: type.symbol(isOn: true), accessibilityDescription: nil) != nil)
+        }
+        let rows = LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+            ForEach(devices) { device in
+                DeviceCardView(device: device, store: fixture.store, showRoomBadge: false, isCompactTile: true)
+                    .modifier(LayoutEditable(
+                        deviceId: device.id, size: .half, isDragging: false, dragOffset: .zero,
+                        switchType: Binding(
+                            get: { fixture.store.haSwitchType(for: device) ?? .light },
+                            set: { fixture.store.setHASwitchType($0, for: device.id) }
+                        ),
+                        onCycleSize: {}
+                    ))
+            }
+        }
+        assertRendered(
+            snapshotReady(rows.padding(12).environment(\.isEditingLayout, true)),
+            size: CGSize(width: 340, height: 160),
+            named: "relay-types-compact"
+        )
     }
 
     // MARK: - Rendering switches

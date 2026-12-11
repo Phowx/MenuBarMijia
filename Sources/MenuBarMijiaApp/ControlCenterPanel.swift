@@ -402,6 +402,9 @@ public struct ControlCenterPanel: View {
             isDragging: draggingId == device.id,
             isResizing: activeResize?.deviceId == device.id,
             dragOffset: dragOffset(for: device.id),
+            switchType: store.haSwitchType(for: device).map { current in
+                Binding(get: { store.haSwitchType(for: device) ?? current }, set: { store.setHASwitchType($0, for: device.id) })
+            },
             onCycleSize: { cycleSize(device) },
             onBeginResize: { beginResizeIfNeeded(device.id) },
             onResizeDrag: { translation in updateResize(device.id, translation: translation) },
