@@ -150,7 +150,7 @@ extension HomeStore {
             updated.kind = .light(s)
             return DeviceEffect(updated: updated, command: .setLightPower(entityId: s.entityId, isOn: on), restore: [restore])
 
-        case (.brightness(let percent), .light(var s)):
+        case (.brightness(let percent), .light(var s)) where !s.isOnOffOnly:
             var restore: [DeviceCommand] = []
             if !s.isOn { restore.append(.setLightPower(entityId: s.entityId, isOn: false)) }
             if let previous = s.brightnessPercent {
@@ -163,7 +163,7 @@ extension HomeStore {
             updated.kind = .light(s)
             return DeviceEffect(updated: updated, command: .setLightBrightness(entityId: s.entityId, percent: percent), restore: restore)
 
-        case (.colorTemperature(let kelvin), .light(var s)):
+        case (.colorTemperature(let kelvin), .light(var s)) where !s.isOnOffOnly:
             var restore: [DeviceCommand] = []
             if !s.isOn { restore.append(.setLightPower(entityId: s.entityId, isOn: false)) }
             if let prevKelvin = s.colorTempKelvin {
@@ -178,7 +178,7 @@ extension HomeStore {
             updated.kind = .light(s)
             return DeviceEffect(updated: updated, command: .setLightColorTemp(entityId: s.entityId, kelvin: kelvin), restore: restore)
 
-        case (.lightEffect(let effect), .light(var s)):
+        case (.lightEffect(let effect), .light(var s)) where !s.isOnOffOnly:
             var restore: [DeviceCommand] = []
             if !s.isOn { restore.append(.setLightPower(entityId: s.entityId, isOn: false)) }
             if let prevEffect = s.currentEffect {

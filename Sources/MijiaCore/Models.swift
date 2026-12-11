@@ -51,6 +51,9 @@ public struct LightSpec: Equatable, Sendable {
     public var currentEffect: String?
     public var availableEffects: [String]
 
+    /// Home Assistant relays presented as lights can only switch power.
+    public var isOnOffOnly: Bool { entityId.hasPrefix("switch.") }
+
     public init(
         entityId: String,
         isOn: Bool,
@@ -469,7 +472,9 @@ public struct SmartDevice: Identifiable, Equatable, Sendable {
     /// Whether this device has an expandable secondary control drawer
     public var hasDetailDrawer: Bool {
         switch kind {
-        case .light, .climate, .fan, .fridge, .vacuum, .speaker, .tv, .camera:
+        case .light(let spec):
+            return !spec.isOnOffOnly
+        case .climate, .fan, .fridge, .vacuum, .speaker, .tv, .camera:
             return true
         case .plug(let s):
             return s.powerWatts != nil || s.energyKwh != nil || s.childLockEntityId != nil

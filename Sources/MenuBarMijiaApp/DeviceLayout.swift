@@ -208,6 +208,7 @@ struct LayoutEditable: ViewModifier {
     let isDragging: Bool
     var isResizing: Bool = false
     let dragOffset: CGSize
+    var switchType: Binding<HASwitchType>?
     let onCycleSize: () -> Void
     var onBeginResize: () -> Void = {}
     var onResizeDrag: (CGSize) -> Void = { _ in }
@@ -274,6 +275,30 @@ struct LayoutEditable: ViewModifier {
                     .padding(.bottom, -4)
                     .padding(.trailing, -4)
                     .transition(.scale(scale: 0.92, anchor: .bottomTrailing).combined(with: .opacity))
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if editing, !isDragging, !isResizing, let switchType {
+                Menu {
+                    Picker(L10n.tr("开关类型", "Switch Type"), selection: switchType) {
+                        ForEach(HASwitchType.allCases, id: \.self) { type in
+                            Label(type.title, systemImage: type.symbol(isOn: false)).tag(type)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                } label: {
+                    Image(systemName: switchType.wrappedValue.symbol(isOn: false))
+                        .font(.system(size: DesignTokens.TypeSize.caption, weight: .semibold))
+                        .frame(width: 30, height: 24)
+                        .background(.regularMaterial, in: Capsule())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .padding(6)
+                .accessibilityLabel(L10n.tr("开关类型", "Switch Type"))
+                .accessibilityValue(switchType.wrappedValue.title)
+                .panelHelp(L10n.tr("更改开关类型", "Change switch type"))
             }
         }
         .offset(dragOffset)

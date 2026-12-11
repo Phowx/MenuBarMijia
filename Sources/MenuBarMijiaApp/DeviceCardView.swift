@@ -82,7 +82,13 @@ public struct DeviceCardView: View {
         quickIndex != nil && (store.isOptionKeyPressed || store.focusedDeviceId != nil)
     }
 
-    private var accent: Color { DevicePalette.accentColor(for: device) }
+    private var accent: Color {
+        switch store.haSwitchType(for: device) {
+        case .fan: DesignTokens.Orb.fan
+        case .toggle, .outlet: DesignTokens.Orb.plug
+        case .light, nil: DevicePalette.accentColor(for: device)
+        }
+    }
 
     /// Climate tiles wear their family colour when on; every other kind keeps the white platter.
     private var tileTint: Color? {
@@ -620,6 +626,9 @@ public struct DeviceCardView: View {
     }
 
     private var resolvedSymbolName: String {
+        if let type = store.haSwitchType(for: device) {
+            return type.symbol(isOn: device.isActiveOn)
+        }
         if case .vacuum = device.kind {
             return "circle.dotted.circle.fill"
         }

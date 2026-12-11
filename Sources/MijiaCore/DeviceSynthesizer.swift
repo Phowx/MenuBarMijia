@@ -236,7 +236,7 @@ public enum DeviceSynthesizer {
             let rawDeviceName = dev.name_by_user ?? dev.name ?? "智能设备"
             let cleanName = cleanDeviceName(rawDeviceName, roomName: roomName, model: model)
 
-            if let built = buildSmartDevice(
+            guard let built = buildSmartDevice(
                 deviceId: dev.id,
                 name: cleanName,
                 roomId: roomId,
@@ -244,9 +244,31 @@ public enum DeviceSynthesizer {
                 model: model,
                 entities: devEntities,
                 states: states
-            ) {
-                smartDevices.append(built)
+            ) else { continue }
+
+            if case .light(let spec) = built.kind, spec.isOnOffOnly {
+                let channels = primarySwitches(in: devEntities, states: states)
+                if channels.count > 1 {
+                    for channel in channels {
+                        guard let state = states[channel.entity_id] else { continue }
+                        let channelAreaId = channel.area_id ?? rawAreaId
+                        let channelRoom = normalizeRoomName(areaNameById[channelAreaId] ?? "全屋")
+                        let channelName = channel.name ?? state.attributes["friendly_name"]?.stringValue
+                            ?? channel.original_name ?? channel.entity_id
+                        smartDevices.append(buildSwitchLight(
+                            deviceId: channel.entity_id == spec.entityId ? dev.id : channel.entity_id,
+                            name: cleanDeviceName(channelName, roomName: channelRoom, model: model),
+                            roomId: normalizedRoomId(for: channelRoom, fallback: channelAreaId),
+                            roomName: channelRoom,
+                            model: model,
+                            state: state
+                        ))
+                    }
+                    continue
+                }
             }
+
+            smartDevices.append(built)
         }
 
         let registeredDeviceIds = Set(devices.map(\.id))
@@ -419,6 +441,36 @@ public enum DeviceSynthesizer {
     }
 
     // MARK: - Device Builders
+
+    private static func primarySwitches(in entities: [HAEntityEntry], states: [String: HAEntityState]) -> [HAEntityEntry] {
+        entities.filter { entity in
+            guard entity.entity_id.hasPrefix("switch."),
+                  entity.entity_category == nil,
+                  let state = states[entity.entity_id] else { return false }
+            if state.attributes["device_class"]?.stringValue == "outlet" { return true }
+            let objectId = entity.entity_id.dropFirst("switch.".count)
+            return objectId.firstMatch(of: #/(?:^|_)(?:physical_controls_locked|child_lock|indicator|status_led|status_light|backlight|mute|sleep_mode)(?:_|$)/#) == nil
+        }
+    }
+
+    private static func buildSwitchLight(
+        deviceId: String,
+        name: String,
+        roomId: String,
+        roomName: String,
+        model: String,
+        state: HAEntityState
+    ) -> SmartDevice {
+        SmartDevice(
+            id: deviceId,
+            name: name,
+            roomId: roomId,
+            roomName: roomName,
+            model: model,
+            isOnline: state.isAvailable,
+            kind: .light(LightSpec(entityId: state.entityId, isOn: state.state == "on"))
+        )
+    }
 
     private static func buildSmartDevice(
         deviceId: String,
@@ -709,23 +761,14 @@ public enum DeviceSynthesizer {
             }
             return eid.contains("battery_level")
         }
-        let primarySwitches = entities.filter { entity in
-            guard entity.entity_id.hasPrefix("switch."),
-                  entity.entity_category != "config", entity.entity_category != "diagnostic" else { return false }
-            if states[entity.entity_id]?.attributes["device_class"]?.stringValue == "outlet" { return true }
-            let objectId = entity.entity_id.dropFirst("switch.".count)
-            return objectId.firstMatch(of: #/(?:^|_)(?:physical_controls_locked|child_lock|indicator|mute|sleep_mode)(?:_|$)/#) == nil
-        }
-        let outletSwitch = primarySwitches.first {
+        let switches = primarySwitches(in: entities, states: states)
+        let outletSwitch = switches.first {
             states[$0.entity_id]?.attributes["device_class"]?.stringValue == "outlet"
         }
-        if model.contains("plug") || eids.contains(where: { $0.hasPrefix("switch.cuco") })
-            || (!primarySwitches.isEmpty && (outletSwitch != nil || (tempId == nil && humId == nil))
-                && !eids.contains(where: { $0.hasPrefix("media_player.") })) {
-            guard let swId = outletSwitch?.entity_id
-                    ?? primarySwitches.first(where: { $0.entity_id.contains("_on_") })?.entity_id
-                    ?? primarySwitches.first?.entity_id,
-                  let st = states[swId] else { return nil }
+        let primarySwitch = switches.first(where: { $0.entity_id.contains("_on_") }) ?? switches.first
+        if outletSwitch != nil || model.lowercased().contains("plug") || eids.contains(where: { $0.hasPrefix("switch.cuco") }),
+           let swId = (outletSwitch ?? primarySwitch)?.entity_id,
+           let st = states[swId] {
 
             let powerId = eids.first(where: { $0.hasPrefix("sensor.") && $0.contains("electric_power") })
             let energyId = eids.first(where: { $0.hasPrefix("sensor.") && $0.contains("power_consumption") })
@@ -821,6 +864,19 @@ public enum DeviceSynthesizer {
                     )
                 )
             }
+        }
+
+        // A relay may expose its board temperature alongside its primary switch.
+        // Prefer the control card after all dedicated device types have had a chance to match.
+        if !model.lowercased().contains("lock"), let swId = primarySwitch?.entity_id, let st = states[swId] {
+            return buildSwitchLight(
+                deviceId: deviceId,
+                name: name,
+                roomId: roomId,
+                roomName: roomName,
+                model: model,
+                state: st
+            )
         }
 
         if tempId != nil || humId != nil {
