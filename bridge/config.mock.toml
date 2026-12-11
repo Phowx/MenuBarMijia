@@ -1,0 +1,36 @@
+[bridge]
+name = "MiOT Demo Bridge"
+port = 51826
+state_dir = "state/demo"
+# 如需指定局域网网卡，填宿主机的局域网 IPv4。
+# address = "192.0.2.2"
+
+[[devices]]
+aid = 2
+name = "演示灯"
+kind = "light"
+backend = "mock"
+poll_interval = 2
+properties = { on = [2, 1], brightness = [2, 2], color_temperature = [2, 3] }
+initial = { on = false, brightness = 55, color_temperature = 4000 }
+
+[[devices]]
+aid = 3
+name = "演示面板第一路"
+kind = "light"
+backend = "mock"
+poll_interval = 2
+properties = { on = [2, 1] }
+initial = { on = true }
+
+[[devices]]
+aid = 4
+name = "演示空调"
+kind = "climate"
+backend = "mock"
+poll_interval = 2
+properties = { on = [2, 1], mode = [2, 2], target_temperature = [2, 3], current_temperature = [3, 1], activity = [2, 4] }
+initial = { on = false, mode = 1, target_temperature = 25, current_temperature = 27.5, activity = 1 }
+mode_values = { cool = 1, heat = 2 }
+activity_values = { idle = 0, cool = 1, heat = 2 }
+temperature_range = [16, 30, 0.5]

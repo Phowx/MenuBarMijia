@@ -1,0 +1,5 @@
+HAP-python[qrcode]==5.2.0
+cryptography>=44,<50
+micloud==0.6
+requests>=2.32.4,<3
+tomlkit>=0.13,<1
