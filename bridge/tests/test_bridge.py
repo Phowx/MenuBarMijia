@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import tomlkit
 from micloud import miutils
 
 from mi_bridge.__main__ import make_driver
@@ -55,7 +56,7 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
 
             with (patch.object(cloud, "request", side_effect=request),
                   patch.object(switch, "publish") as publish,
-                  patch("mi_bridge.accessories.POWER_READBACK_DELAYS", (0, 0, 0))):
+                  patch("mi_bridge.accessories.WRITE_READBACK_DELAYS", (0, 0, 0))):
                 await switch.refresh()
                 requested = True
                 readings = iter([False, False, True])
@@ -70,6 +71,115 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
                 await set_power(requested)
                 self.assertIs(on.value, True)
                 publish.assert_called_with(True, on, immediate=True)
+
+                polling = asyncio.Event()
+                release_poll = asyncio.Event()
+                prop = switch.spec.properties["on"]
+
+                async def stale_poll(_props):
+                    polling.set()
+                    await release_poll.wait()
+                    return {prop: True}
+
+                with patch.object(switch.backend, "poll", side_effect=stale_poll):
+                    poll = asyncio.create_task(switch.refresh(poll=True))
+                    await polling.wait()
+                    try:
+                        readings = iter([False])
+                        await asyncio.wait_for(set_power(False), 1)
+                    finally:
+                        release_poll.set()
+                        await poll
+                self.assertIs(on.value, False)
+                self.assertIs(switch.confirmed["On"], False)
+
+    async def test_next_cloud_write_interrupts_stale_confirmation_delay(self):
+        config = load_config(ROOT / "config.mock.toml")
+        config.address = "127.0.0.1"
+        cloud = Cloud("cn", Path("unused"))
+        config.devices = [build_device({
+            "aid": 18, "name": "Switch", "kind": "switch", "backend": "cloud",
+            "did": "fixture", "properties": {"on": [2, 1]},
+        }, cloud)]
+        first_readback = asyncio.Event()
+        writes = []
+
+        async def request(endpoint, data, *, priority=False):
+            row = data["params"][0]
+            if endpoint.endswith("/set"):
+                writes.append(row["value"])
+                return [{**row, "code": 1}]
+            if priority and writes == [True]:
+                first_readback.set()
+            return [{**row, "code": 0, "value": False}]
+
+        with tempfile.TemporaryDirectory() as directory:
+            config.state_dir = Path(directory)
+            driver = make_driver(config, advertise=False)
+            switch = driver.accessory.accessories[18]
+            iid = switch.iid_manager.get_iid(switch.characteristics["On"])
+
+            def set_power(value):
+                driver.set_characteristics({"characteristics": [{"aid": 18, "iid": iid, "value": value}]},
+                                           ("127.0.0.1", 43210))
+
+            with (patch.object(cloud, "request", side_effect=request),
+                  patch("mi_bridge.accessories.WRITE_READBACK_DELAYS", (0, 30))):
+                await switch.refresh()
+                set_power(True)
+                await asyncio.wait_for(first_readback.wait(), 1)
+                set_power(False)
+                await asyncio.wait_for(asyncio.gather(*switch.pending), 1)
+            self.assertEqual(writes, [True, False])
+            self.assertIs(switch.confirmed["On"], False)
+
+    async def test_cloud_brightness_and_color_temperature_wait_for_readback(self):
+        config = load_config(ROOT / "config.mock.toml")
+        config.address = "127.0.0.1"
+        cloud = Cloud("cn", Path("unused"))
+        config.devices = [build_device({
+            "aid": 18, "name": "Lamp", "kind": "light", "backend": "cloud", "did": "fixture",
+            "properties": {"on": [2, 1], "brightness": [2, 2], "color_temperature": [2, 3]},
+        }, cloud)]
+        with tempfile.TemporaryDirectory() as directory:
+            config.state_dir = Path(directory)
+            driver = make_driver(config, advertise=False)
+            lamp = driver.accessory.accessories[18]
+            chars = lamp.characteristics
+            expected = {"Brightness": 90, "ColorTemperature": 250}
+            requested = {}
+            readbacks = 0
+
+            async def request(endpoint, data, *, priority=False):
+                nonlocal readbacks
+                if endpoint.endswith("/set"):
+                    for row in data["params"]:
+                        requested[row["piid"]] = row["value"]
+                    return [{**row, "code": 1} for row in data["params"]]
+                values = {1: True, 2: 35, 3: 3000}
+                if priority:
+                    readbacks += 1
+                    for name, value in expected.items():
+                        self.assertEqual(chars[name].value, value)
+                    if readbacks == 2:
+                        # The device quantizes Kelvin. Both values map to the same HomeKit mired.
+                        values.update({**requested, 3: 4001})
+                return [{**row, "code": 0, "value": values[row["piid"]]} for row in data["params"]]
+
+            with (patch.object(cloud, "request", side_effect=request),
+                  patch.object(lamp, "publish") as publish,
+                  patch("mi_bridge.accessories.WRITE_READBACK_DELAYS", (0, 0, 0))):
+                await lamp.refresh()
+                publish.reset_mock()
+                driver.set_characteristics({"characteristics": [
+                    {"aid": 18, "iid": lamp.iid_manager.get_iid(chars[name]), "value": value}
+                    for name, value in expected.items()
+                ]}, ("127.0.0.1", 43210))
+                await asyncio.gather(*lamp.pending)
+                self.assertEqual(readbacks, 2)
+                for name, value in expected.items():
+                    self.assertEqual(lamp.confirmed[name], value)
+                    publish.assert_any_call(value, chars[name], immediate=True)
 
     async def test_paired_switch_keeps_homekit_identity_and_last_accepted_command(self):
         config = load_config(ROOT / "config.mock.toml")
@@ -344,26 +454,84 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
 
         async def request(_post, _endpoint, data):
             self.assertTrue(cloud.lock.locked())
-            name = data["name"]
+            name = data.get("name", "queued poll batch")
             order.append(name)
             if name == "active poll":
                 reading.set()
                 await release.wait()
+            if name == "queued poll batch":
+                self.assertEqual(len(data["params"]), 3)
+                return [
+                    {**row, "code": -1 if row["did"] == "offline" else 0, "value": row["did"] == "lamp"}
+                    for row in reversed(data["params"])
+                ]
             return name
 
-        with patch("mi_bridge.backends.asyncio.to_thread", side_effect=request):
+        prop = Property(2, 1)
+        lamp = CloudDevice(cloud, "lamp")
+        fan = CloudDevice(cloud, "fan")
+        offline = CloudDevice(cloud, "offline")
+        with (patch("mi_bridge.backends.asyncio.to_thread", side_effect=request),
+              patch("mi_bridge.backends.POLL_BATCH_WINDOW", 0)):
             active = asyncio.create_task(cloud.request("miotspec/prop/get", {"name": "active poll"}))
             await reading.wait()
-            queued = asyncio.create_task(cloud.request("miotspec/prop/get", {"name": "queued poll"}))
-            await asyncio.sleep(0)
+            queued = [asyncio.create_task(device.poll([prop])) for device in (lamp, fan, lamp, offline)]
+            async with asyncio.timeout(1):
+                while cloud.poller.task is None or cloud.poller.polls:
+                    await asyncio.sleep(0)
             write = asyncio.create_task(cloud.request("miotspec/prop/set", {"name": "control"}))
             await asyncio.sleep(0)
             confirmation = asyncio.create_task(cloud.request("miotspec/prop/get", {"name": "confirmation"}, priority=True))
             await asyncio.sleep(0)
             self.assertEqual(order, ["active poll"])
             release.set()
-            await asyncio.wait_for(asyncio.gather(active, queued, write, confirmation), 1)
-        self.assertEqual(order, ["active poll", "control", "confirmation", "queued poll"])
+            _, _, _, *values = await asyncio.wait_for(
+                asyncio.gather(active, write, confirmation, *queued, return_exceptions=True), 1,
+            )
+        self.assertEqual(order, ["active poll", "control", "confirmation", "queued poll batch"])
+        self.assertEqual(values[:3], [{prop: True}, {prop: False}, {prop: True}])
+        self.assertIsInstance(values[3], DeviceError)
+        await cloud.close()
+
+    async def test_lan_climate_polling_uses_two_batches_and_falls_back_to_individual_reads(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.toml"
+            path.write_text(tomlkit.dumps({"devices": [{
+                "aid": 30 + index, "name": f"Zone {index}", "kind": "climate", "backend": "lan",
+                "host": "127.0.0.1", "token_env": "LAN_TEST_TOKEN" if index < 6 else "OTHER_TEST_TOKEN",
+                "did": f"test.{index}", "mode_values": {"heat": 1},
+                "properties": {"on": [2, 1], "mode": [2, 2], "current_temperature": [2, 3],
+                               "target_temperature": [2, 4]},
+            } for index in range(7)]}))
+            with patch.dict("os.environ", {"LAN_TEST_TOKEN": FakeMiio.token, "OTHER_TEST_TOKEN": "0" * 32}):
+                zones = load_config(path).devices
+        poller = zones[0].backend.poller
+        self.assertIsNotNone(poller)
+        self.assertTrue(all(zone.backend.poller is poller for zone in zones[:6]))
+        self.assertIsNone(zones[6].backend.poller)
+
+        batch_sizes = []
+
+        async def fetch(params):
+            batch_sizes.append(len(params))
+            return [{**row, "code": 0, "value": row["did"]} for row in reversed(params)]
+
+        with (patch.object(poller, "fetch", side_effect=fetch),
+              patch("mi_bridge.backends.POLL_BATCH_WINDOW", 0)):
+            results = await asyncio.gather(*(zone.backend.poll(zone.readable_properties.values()) for zone in zones[:6]))
+        self.assertEqual(batch_sizes, [12, 12])
+        for index, result in enumerate(results):
+            self.assertEqual(len(result), 4)
+            self.assertEqual(set(result.values()), {f"test.{index}"})
+
+        backend = zones[0].backend
+        prop = Property(2, 1)
+        rows_without_did = [{"siid": 2, "piid": 1, "code": 0, "value": True}]
+        with (patch.object(poller, "fetch", return_value=rows_without_did),
+              patch.object(backend, "_get", return_value=rows_without_did) as get):
+            self.assertEqual(await backend.poll([prop]), {prop: True})
+            get.assert_called_once()
+        await poller.close()
 
     async def test_lan_round_trip(self):
         loop = asyncio.get_running_loop()
@@ -412,15 +580,24 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "micloud.json"
             security = base64.b64encode(b"x" * 16).decode()
-            path.write_text(json.dumps({"serviceToken": {
-                "userId": 123, "serviceToken": "fake-session", "ssecurity": security,
-            }}))
-            backend = CloudDevice(Cloud("sg", path), "blt.sample")
+            def save_credentials(token, client_id=None):
+                path.write_text(json.dumps({"serviceToken": {
+                    "userId": 123, "serviceToken": token, "ssecurity": security, "clientId": client_id,
+                }}))
+
+            save_credentials("fake-session", "initial-client")
+            cloud = Cloud("sg", path)
+            backend = CloudDevice(cloud, "blt.sample")
             prop = Property(2, 1)
             stored = False
+            sent_cookies = []
+            session = miutils.get_session()
 
             def post(url, **kwargs):
                 nonlocal stored
+                self.assertNotIn("response-only", session.cookies)
+                session.cookies.set("response-only", "discard-me")
+                sent_cookies.append(kwargs["cookies"])
                 form = kwargs["data"]
                 nonce = miutils.signed_nonce(security, form["_nonce"])
                 body = json.loads(miutils.decrypt_rc4(nonce, form["data"]))
@@ -436,13 +613,20 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
                 }))
                 return response
 
-            context = Mock()
-            context.__enter__ = Mock(return_value=Mock(post=post))
-            context.__exit__ = Mock()
-            with patch("mi_bridge.backends.miutils.get_session", return_value=context):
+            with (patch("mi_bridge.backends.miutils.get_session", return_value=session) as get_session,
+                  patch.object(session, "post", side_effect=post),
+                  patch.object(session, "close", wraps=session.close) as close):
                 self.assertFalse((await backend.read([prop]))[prop])
+                save_credentials("renewed-session")
                 await backend.write({prop: True})
                 self.assertTrue((await backend.read([prop]))[prop])
+                get_session.assert_called_once()
+                self.assertEqual([cookies["serviceToken"] for cookies in sent_cookies],
+                                 ["fake-session", "renewed-session", "renewed-session"])
+                self.assertEqual(sent_cookies[0]["deviceId"], "initial-client")
+                self.assertNotIn("deviceId", sent_cookies[1])
+                await cloud.close()
+                close.assert_called_once()
 
 
 if __name__ == "__main__":

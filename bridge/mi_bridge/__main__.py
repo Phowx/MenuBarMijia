@@ -15,7 +15,7 @@ from pyhap.const import HAP_SERVER_STATUS
 
 from . import management
 from .accessories import MiotAccessory
-from .backends import DeviceError
+from .backends import DeviceError, LanDevice
 from .config import load_config
 
 
@@ -79,6 +79,11 @@ async def run_bridge(config, publish_pairing=False):
             pairing_file.unlink(missing_ok=True)
         for signum in registered:
             loop.remove_signal_handler(signum)
+        lan_pollers = {
+            spec.backend.poller for spec in config.devices
+            if isinstance(spec.backend, LanDevice) and spec.backend.poller is not None
+        }
+        await asyncio.gather(*(poller.close() for poller in lan_pollers))
 
 
 async def inspect(config, command, aid):
@@ -119,6 +124,21 @@ async def manage(path, config, action):
     return management.save_mapping(path, request)
 
 
+async def execute(args, config):
+    try:
+        if args.command == "run":
+            await run_bridge(config, args.pairing_info)
+        elif args.command == "manage":
+            path = Path(args.config).resolve()
+            result = await manage(path, config, args.action)
+            print(json.dumps(result, ensure_ascii=False))
+        else:
+            await inspect(config, args.command, getattr(args, "aid", None))
+    finally:
+        if config.cloud is not None:
+            await config.cloud.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description="独立的米家 HomeKit 桥")
     parser.add_argument("-c", "--config", default="config.mock.toml")
@@ -133,15 +153,7 @@ def main():
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
-        config = load_config(args.config)
-        if args.command == "run":
-            asyncio.run(run_bridge(config, args.pairing_info))
-        elif args.command == "manage":
-            path = Path(args.config).resolve()
-            result = asyncio.run(manage(path, config, args.action))
-            print(json.dumps(result, ensure_ascii=False))
-        else:
-            asyncio.run(inspect(config, args.command, getattr(args, "aid", None)))
+        asyncio.run(execute(args, load_config(args.config)))
     except (DeviceError, OSError, TypeError, ValueError, KeyError) as exc:
         sys.exit(f"错误：{exc}")
     except KeyboardInterrupt:
