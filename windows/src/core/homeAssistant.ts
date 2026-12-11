@@ -2,6 +2,7 @@ import { sha256 } from "./miCloudCrypto.js";
 import {
   deviceEnvironmentReading,
   environmentReadingPriority,
+  isSwitchLight,
   type DeviceCommand,
   type DeviceKind,
   type SmartDevice,
@@ -133,15 +134,21 @@ export function parseCachedHAHome(value: unknown): { identity: string; home: Syn
   }
 }
 
-export function homeAssistantIdentity(baseURL: string, token: string): string | null {
+export function homeAssistantOrigin(baseURL: string): string | null {
   try {
     const url = new URL(baseURL.trim());
     if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password || !url.hostname) return null;
-    const digest = sha256(new TextEncoder().encode(token));
-    return `${url.origin}|${Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+    return url.origin;
   } catch {
     return null;
   }
+}
+
+export function homeAssistantIdentity(baseURL: string, token: string): string | null {
+  const origin = homeAssistantOrigin(baseURL);
+  if (!origin) return null;
+  const digest = sha256(new TextEncoder().encode(token));
+  return `${origin}|${Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
 }
 
 export function homeAssistantCommand(command: DeviceCommand, devices: readonly SmartDevice[]): DeviceCommand {
@@ -156,10 +163,32 @@ export function homeAssistantCommand(command: DeviceCommand, devices: readonly S
   return { ...command, resumeMode };
 }
 
+function primarySwitches(entities: Row[], states: Map<string, HAState>) {
+  return entities.flatMap((entity) => {
+    const id = text(entity.entity_id);
+    const state = states.get(id);
+    if (!state || !id.startsWith("switch.") || entity.entity_category != null) return [];
+    const auxiliary = /(?:^|_)(?:physical_controls_locked|child_lock|indicator|status_led|status_light|backlight|mute|sleep_mode)(?:_|$)/.test(id.slice(7));
+    return state.attributes.device_class === "outlet" || !auxiliary ? [{ entity, state }] : [];
+  }).sort((a, b) => {
+    const primaryOrder = Number(b.state.entityId.includes("_on_")) - Number(a.state.entityId.includes("_on_"));
+    return primaryOrder || a.state.entityId.localeCompare(b.state.entityId);
+  });
+}
+
+function switchLight(state: HAState): Extract<DeviceKind, { kind: "light" }> {
+  return {
+    kind: "light", entityId: state.entityId, isOn: state.state === "on",
+    brightnessPercent: null, colorTempKelvin: null, minKelvin: 2700, maxKelvin: 6500,
+    currentEffect: null, availableEffects: [],
+  };
+}
+
 function buildKind(
   entities: Row[],
   states: Map<string, HAState>,
   model: string,
+  switches: ReturnType<typeof primarySwitches>,
 ): { kind: DeviceKind; online: boolean } | null {
   const find = (
     domain: string,
@@ -207,6 +236,9 @@ function buildKind(
         text(entry.entity_id),
       ),
   );
+  const outlet = switches.find(({ state }) => state.attributes.device_class === "outlet");
+  const primary = switches[0];
+  const plug = outlet ?? (model.toLowerCase().includes("plug") || switches.some(({ state }) => state.entityId.startsWith("switch.cuco")) ? primary : undefined);
   let state: HAState | undefined;
   let kind: DeviceKind;
   if ((state = find("climate"))) {
@@ -303,19 +335,8 @@ function buildKind(
           ? camera.attributes.entity_picture
           : null,
     };
-  } else if (
-    (state = find(
-      "switch",
-      (entry) =>
-        entry.entity_category !== "config" &&
-        entry.entity_category !== "diagnostic" &&
-        (states.get(text(entry.entity_id))?.attributes.device_class === "outlet" ||
-          (!/(?:^|_)(?:physical_controls_locked|child_lock|indicator|mute|sleep_mode)(?:_|$)/.test(
-            text(entry.entity_id).split(".")[1] ?? "",
-          ) &&
-            (model.includes("plug") || (!sensor("temperature") && !sensor("humidity"))))),
-    ))
-  ) {
+  } else if (plug) {
+    state = plug.state;
     const lock = find("switch", (entry) =>
       /child_lock|physical_controls_locked/.test(text(entry.entity_id)),
     );
@@ -328,6 +349,9 @@ function buildKind(
       childLockEntityId: lock?.entityId ?? null,
       isChildLocked: lock?.state === "on",
     };
+  } else if (primary && !model.toLowerCase().includes("lock")) {
+    state = primary.state;
+    kind = switchLight(state);
   } else {
     const temperature = sensor("temperature"),
       humidity = sensor("humidity");
@@ -378,10 +402,8 @@ export class HomeAssistantSynthesizer {
       name: string,
       areaId: string,
       model: string,
-      entities: Row[],
+      built: { kind: DeviceKind; online: boolean },
     ) => {
-      const built = buildKind(entities, states, model);
-      if (!built) return;
       const rawRoomName = text(
         snapshot.areas.find((area) => area.area_id === areaId)?.name,
         "全屋",
@@ -431,16 +453,24 @@ export class HomeAssistantSynthesizer {
         model.startsWith("lumi.gateway")
       )
         continue;
-      append(
-        id,
-        nonEmpty(device.name_by_user, nonEmpty(device.name, "智能设备")),
-        text(
-          device.area_id,
-          text(entities.find((entity) => entity.area_id)?.area_id),
-        ),
-        model,
-        entities,
-      );
+      const areaId = text(device.area_id, text(entities.find((entity) => entity.area_id)?.area_id));
+      const switches = primarySwitches(entities, states);
+      const built = buildKind(entities, states, model, switches);
+      if (!built) continue;
+      if (built.kind.kind === "light" && isSwitchLight(built.kind) && switches.length > 1) {
+        const primaryId = built.kind.entityId;
+        for (const { entity, state } of switches) {
+          append(
+            state.entityId === primaryId ? id : state.entityId,
+            nonEmpty(entity.name, nonEmpty(state.attributes.friendly_name, nonEmpty(entity.original_name, state.entityId))),
+            text(entity.area_id, areaId),
+            model,
+            { kind: switchLight(state), online: state.state !== "unavailable" && state.state !== "unknown" },
+          );
+        }
+      } else {
+        append(id, nonEmpty(device.name_by_user, nonEmpty(device.name, "智能设备")), areaId, model, built);
+      }
     }
     for (const state of snapshot.states) {
       const entity = registry.get(state.entityId);
@@ -451,6 +481,9 @@ export class HomeAssistantSynthesizer {
           registered.has(text(entity.device_id)))
       )
         continue;
+      const entities = [entity ?? { entity_id: state.entityId }];
+      const built = buildKind(entities, states, "", primarySwitches(entities, states));
+      if (!built) continue;
       append(
         state.entityId,
         nonEmpty(
@@ -459,7 +492,7 @@ export class HomeAssistantSynthesizer {
         ),
         text(entity?.area_id),
         "",
-        [entity ?? { entity_id: state.entityId }],
+        built,
       );
     }
     const scenes = snapshot.states
@@ -521,6 +554,9 @@ export function haServiceCall(command: DeviceCommand): HaServiceCall {
       ? selectEntityId
       : powerEntityId;
   const domain = entity_id.split(".")[0] ?? "";
+  if (domain === "switch" && (command.kind === "setLightBrightness" || command.kind === "setLightColorTemp" || command.kind === "setLightEffect")) {
+    throw new Error("Home Assistant switch only supports power control");
+  }
   const call = (service: string, data: Row = {}): HaServiceCall => ({
     domain,
     service,

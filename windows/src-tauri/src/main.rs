@@ -371,10 +371,11 @@ async fn native_http(
     for (name, val) in resp.headers().iter() {
         if let Ok(v_str) = val.to_str() {
             let key = name.as_str().to_lowercase();
+            let separator = if key == "set-cookie" { "\n" } else { "; " };
             out_headers
                 .entry(key)
                 .and_modify(|existing| {
-                    existing.push_str("; ");
+                    existing.push_str(separator);
                     existing.push_str(v_str);
                 })
                 .or_insert_with(|| v_str.to_string());

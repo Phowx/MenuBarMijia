@@ -785,6 +785,13 @@ body {
   gap: 9px;
 }
 
+.cc-tile .cc-switch-type {
+  width: calc(100% - 40px);
+  margin: 0 0 8px 11px;
+  padding: 3px 6px;
+  font-size: 11px;
+}
+
 .cc-tile-orb {
   width: 34px;
   height: 34px;
@@ -1716,6 +1723,12 @@ body {
   width: 100%;
   height: 100%;
   object-fit: contain;
+}
+
+.cc-renewal-card .cc-qr-box {
+  padding: 0;
+  border: 0;
+  background: none;
 }
 
 .cc-field {

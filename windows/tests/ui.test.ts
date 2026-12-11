@@ -9,6 +9,8 @@ import { installWindow } from "./dom.js";
 import { MenuMijiaWindowsApp } from "../src/ui/app.js";
 import type { DeviceIntent } from "../src/core/models.js";
 import { cloudFixture } from "./cloudFixture.js";
+import { sampleDevices, sampleScenes } from "./sampleHome.js";
+import { resolveLanguage, setLanguage } from "../src/core/i18n.js";
 import { MiCloudClient, MiotSynthesizer } from "../src/core/miCloudClient.js";
 import { MiCloudCrypto } from "../src/core/miCloudCrypto.js";
 
@@ -33,12 +35,34 @@ function textOf(selector: string): string {
   return element(selector).textContent ?? "";
 }
 
-function startDemo(): void {
+function seedConnectedHome(extra: Record<string, unknown> = {}): void {
+  const baseURL = "http://localhost:8123";
+  const token = "sample-token";
+  const preference = extra.interfaceLanguage === "en" || extra.interfaceLanguage === "zh-Hans" ? extra.interfaceLanguage : "system";
+  setLanguage(resolveLanguage(preference, window.navigator.languages));
   localStorage.setItem("menumijia.windows.settings.v2", JSON.stringify({
-    connectionMode: "demo",
+    connectionMode: "homeAssistant",
+    haBaseURL: baseURL,
     hasCompletedOnboarding: true,
+    cachedHAHome: {
+      identity: homeAssistantIdentity(baseURL, token),
+      home: { devices: sampleDevices(), scenes: sampleScenes(), rooms: [], environmentReadings: [] },
+    },
+    ...extra,
   }));
+  const previous = window.__TAURI_INTERNALS__?.invoke;
+  const invoke = async (name: string, args: Record<string, unknown> = {}) => {
+    if (name === "secure_store_get") return args.name === "ha_token" ? token : null;
+    if (name === "ha_snapshot") return new Promise<never>(() => {});
+    return previous?.(name, args);
+  };
+  Object.defineProperty(window, "__TAURI_INTERNALS__", { value: { invoke }, configurable: true });
+}
+
+async function startConnectedHome(): Promise<void> {
+  seedConnectedHome();
   new MenuMijiaWindowsApp(element("#app"));
+  await setImmediate();
 }
 
 async function setRange(selector: string, value: string): Promise<void> {
@@ -118,7 +142,7 @@ describe("Service endpoint submission", () => {
     };
     Object.defineProperty(window, "__TAURI_INTERNALS__", { value: { invoke }, configurable: true });
     localStorage.setItem("menumijia.windows.settings.v2", JSON.stringify({
-      connectionMode: "demo",
+      connectionMode: "xiaomiCloud",
       hasCompletedOnboarding: true,
       assistantBaseURL: "HTTPS://API.DeepSeek.com:8443/v1",
       haBaseURL: "http://[::1]:8123/api",
@@ -144,7 +168,7 @@ describe("Service endpoint submission", () => {
     };
     Object.defineProperty(window, "__TAURI_INTERNALS__", { value: { invoke }, configurable: true });
     localStorage.setItem("menumijia.windows.settings.v2", JSON.stringify({
-      connectionMode: "demo",
+      connectionMode: "xiaomiCloud",
       hasCompletedOnboarding: true,
       assistantBaseURL: "https://api.deepseek.com:8443/v1",
       haBaseURL: "",
@@ -182,7 +206,7 @@ describe("Tray startup and primary sensor preferences", () => {
       return undefined;
     };
     Object.defineProperty(window, "__TAURI_INTERNALS__", { value: { invoke }, configurable: true });
-    startDemo();
+    await startConnectedHome();
     assert.deepEqual(writes, []);
     await click("#btn-settings");
     assert.equal((element("#settings-autostart") as HTMLInputElement).checked, true);
@@ -209,7 +233,7 @@ describe("Tray startup and primary sensor preferences", () => {
       return undefined;
     };
     Object.defineProperty(window, "__TAURI_INTERNALS__", { value: { invoke }, configurable: true });
-    startDemo();
+    await startConnectedHome();
     await click("#btn-settings");
     assert.equal((element("#settings-autostart") as HTMLInputElement).disabled, true);
     fail = false;
@@ -219,7 +243,7 @@ describe("Tray startup and primary sensor preferences", () => {
   });
 
   it("shows one primary reading, remembers a selected device, and falls back when it is hidden", async () => {
-    startDemo();
+    await startConnectedHome();
     const labels = () => [...document.querySelectorAll(".cc-env-label")].map((node) => node.textContent);
     assert.deepEqual(labels(), ["客厅"]);
     await click("#btn-settings");
@@ -244,7 +268,7 @@ describe("Tray startup and primary sensor preferences", () => {
 
 describe("Windows device control and undo", () => {
   it("finds devices by name, room, full pinyin and initials without executing input", async () => {
-    startDemo();
+    await startConnectedHome();
     assert.equal(document.querySelector(".cc-search-section"), null);
     assert.equal(element("#btn-device-search").getAttribute("aria-expanded"), "false");
     window.dispatchEvent(new dom.KeyboardEvent("keydown", { key: "f", ctrlKey: true }) as unknown as Event);
@@ -268,14 +292,14 @@ describe("Windows device control and undo", () => {
   });
 
   it("hides a device from cards, search and quick actions and restores it from Settings", async () => {
-    startDemo();
+    await startConnectedHome();
     await click('[data-room="客厅"]');
     const card = '[data-tile-id="light.living_ceiling"]';
     element(card).dispatchEvent(new dom.MouseEvent("contextmenu", { bubbles: true }) as unknown as Event);
     await click('[data-hide-device="light.living_ceiling"]');
     assert.equal(document.querySelector(card), null);
     const saved = JSON.parse(localStorage.getItem("menumijia.windows.settings.v2") ?? "{}");
-    assert.deepEqual(saved.layout.hiddenDeviceIds.demo, ["light.living_ceiling"]);
+    assert.deepEqual(saved.layout.hiddenDeviceIds.homeAssistant, ["light.living_ceiling"]);
     searchFor("xdd");
     assert.match(textOf(".cc-scroll-area"), /找不到匹配的设备/);
     await click("#btn-device-search");
@@ -290,7 +314,7 @@ describe("Windows device control and undo", () => {
   });
 
   it("runs a structured quick action and undoes it using the panel button", async () => {
-    startDemo();
+    await startConnectedHome();
     await click('[data-room="客厅"]');
     await click('[data-quick-action="lights_off"]');
     assert.match(tile("light.living_ceiling"), /已关闭/);
@@ -299,7 +323,7 @@ describe("Windows device control and undo", () => {
   });
 
   it("restores an originally off light without turning it on through brightness", async () => {
-    startDemo();
+    await startConnectedHome();
     await click('[data-toggle-device="light.living_ceiling"]');
     assert.match(tile("light.living_ceiling"), /已关闭/);
     await click('[data-toggle-device="light.living_ceiling"]');
@@ -310,7 +334,7 @@ describe("Windows device control and undo", () => {
   });
 
   it("restores the changed light color temperature without changing brightness", async () => {
-    startDemo();
+    await startConnectedHome();
     await click('[data-expand-device="light.living_ceiling"]');
     await setRange('[data-colortemp="light.living_ceiling"]', "5500");
     assert.match(tile("light.living_ceiling"), /5500K/);
@@ -319,7 +343,7 @@ describe("Windows device control and undo", () => {
   });
 
   it("restores ordinary color temperature after a light-effect action", async () => {
-    startDemo();
+    await startConnectedHome();
     await click('[data-expand-device="light.living_ceiling"]');
     await setRange('[data-colortemp="light.living_ceiling"]', "5500");
     await click('[data-lighteffect="light.living_ceiling"][data-effect="Night"]');
@@ -330,7 +354,7 @@ describe("Windows device control and undo", () => {
   });
 
   it("switches moonlight from the light drawer and restores its original mode on undo", async () => {
-    startDemo();
+    await startConnectedHome();
     await click('[data-expand-device="light.living_ceiling"]');
     const daylight = '[data-lighteffect="light.living_ceiling"][data-effect="Day"]';
     const moonlight = '[data-lighteffect="light.living_ceiling"][data-effect="Night"]';
@@ -346,7 +370,7 @@ describe("Windows device control and undo", () => {
   });
 
   it("restores a fan preset and its initially off power state", async () => {
-    startDemo();
+    await startConnectedHome();
     await click('[data-expand-device="fan.bedroom_standing"]');
     await click('[data-fanpreset="fan.bedroom_standing:Level 4"]');
     assert.match(tile("fan.bedroom_standing"), /Level 4/);
@@ -356,7 +380,7 @@ describe("Windows device control and undo", () => {
   });
 
   it("restores fan oscillation and its initially off power state", async () => {
-    startDemo();
+    await startConnectedHome();
     await click('[data-expand-device="fan.bedroom_standing"]');
     await click('[data-fanosc="fan.bedroom_standing"]');
     assert.match(tile("fan.bedroom_standing"), /摇头/);
@@ -921,7 +945,7 @@ describe("Credentials move out of localStorage (#28)", () => {
     };
     Object.defineProperty(window, "__TAURI_INTERNALS__", { value: { invoke }, configurable: true });
     localStorage.setItem("menumijia.windows.settings.v2", JSON.stringify({
-      connectionMode: "demo",
+      connectionMode: "xiaomiCloud",
       hasCompletedOnboarding: true,
       assistantBaseURL: "https://openrouter.ai/api/v1",
       openRouterApiKey: "sk-live",
@@ -960,7 +984,7 @@ describe("Credentials move out of localStorage (#28)", () => {
 
 describe("全关 (#23)", () => {
   it("needs a hold in the classic skin and leaves the plug on", async () => {
-    startDemo();
+    await startConnectedHome();
     const button = element("#btn-all-off");
     assert.match(button.textContent ?? "", /全关 \(3\)/);
     button.click();
@@ -1005,6 +1029,35 @@ describe("Xiaomi cloud region switch (#37)", () => {
 });
 
 describe("Windows personal edition", () => {
+  it("migrates a retired demo preference to the saved Xiaomi account", async () => {
+    cloudFixture([]);
+    const key = "menumijia.windows.settings.v2";
+    const settings = JSON.parse(localStorage.getItem(key)!);
+    const { miSession, ...safe } = settings;
+    const nativeInvoke = window.__TAURI_INTERNALS__!.invoke;
+    const invoke = async (name: string, args: Record<string, unknown> = {}) => {
+      if (name === "secure_store_get") return args.name === "mi_session" ? JSON.stringify(miSession) : null;
+      return nativeInvoke(name, args);
+    };
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { value: { invoke }, configurable: true });
+    localStorage.setItem(key, JSON.stringify({ ...safe, connectionMode: "demo" }));
+    new MenuMijiaWindowsApp(element("#app"));
+    await waitFor(() => Boolean(document.querySelector('[data-body-device="fixture-light"]')));
+    assert.equal(JSON.parse(localStorage.getItem(key)!).connectionMode, "xiaomiCloud");
+    await click("#btn-settings");
+    assert.equal(document.querySelector('[data-conn-mode="demo"]'), null);
+  });
+
+  it("takes a retired demo preference with no saved accounts to setup", async () => {
+    localStorage.setItem("menumijia.windows.settings.v2", JSON.stringify({ connectionMode: "demo", hasCompletedOnboarding: true }));
+    new MenuMijiaWindowsApp(element("#app"));
+    await setImmediate();
+    assert.equal(document.querySelectorAll("[data-tile-id]").length, 0);
+    assert.ok(document.querySelector("#btn-start-qr"));
+    await click("#btn-setup-ha");
+    assert.ok(document.querySelector("#settings-ha-url"));
+  });
+
   it("starts with legacy assistant and updater preferences without contacting either service", async () => {
     const commands: string[] = [];
     const invoke = async (name: string) => {
@@ -1013,7 +1066,7 @@ describe("Windows personal edition", () => {
     };
     Object.defineProperty(window, "__TAURI_INTERNALS__", { value: { invoke }, configurable: true });
     localStorage.setItem("menumijia.windows.settings.v2", JSON.stringify({
-      connectionMode: "demo",
+      connectionMode: "xiaomiCloud",
       hasCompletedOnboarding: true,
       autoCheckUpdates: true,
       assistantBaseURL: "https://api.deepseek.com/v1",
@@ -1043,7 +1096,7 @@ describe("Windows personal edition", () => {
     };
     Object.defineProperty(window, "__TAURI_INTERNALS__", { value: { invoke }, configurable: true });
     localStorage.setItem("menumijia.windows.settings.v2", JSON.stringify({
-      connectionMode: "demo", hasCompletedOnboarding: true, panelHeight: "tall",
+      connectionMode: "xiaomiCloud", hasCompletedOnboarding: true, panelHeight: "tall",
     }));
     Object.defineProperties(window, {
       innerWidth: { value: 480, configurable: true },
@@ -1069,17 +1122,65 @@ describe("Windows personal edition", () => {
   });
 });
 
-describe("Interface language and temperature units (#52)", () => {
-  function seed(extra: Record<string, unknown>): void {
-    localStorage.setItem("menumijia.windows.settings.v2", JSON.stringify({
-      connectionMode: "demo",
-      hasCompletedOnboarding: true,
-      ...extra,
-    }));
-  }
+describe("Xiaomi authorization renewal", () => {
+  const key = "menumijia.windows.settings.v2";
 
+  it("shows a three-day warning, renews inline, and saves the new expiry in credentials", async () => {
+    const cloud = cloudFixture([]);
+    const settings = JSON.parse(localStorage.getItem(key)!);
+    settings.miSession.expiresAt = Date.now() + 2 * 86400_000;
+    settings.panelSize = { width: 360, height: 380 };
+    localStorage.setItem(key, JSON.stringify(settings));
+    cloud.setResponse("/longPolling/loginUrl?", { status: 200, headers: {}, body: JSON.stringify({ qr: "https://account.xiaomi.com/qr", loginUrl: "https://account.xiaomi.com/login", lp: "https://account.xiaomi.com/poll-renew", timeout: 30 }) });
+    cloud.setResponse("/sts-renew", { status: 200, headers: { "set-cookie": "serviceToken=renewed; Max-Age=864000" }, body: "" });
+    const nativeInvoke = window.__TAURI_INTERNALS__!.invoke;
+    const polls: Array<(value: unknown) => void> = [];
+    const sessions: Array<{ serviceToken: string; expiresAt: number }> = [];
+    const invoke = async (name: string, args: Record<string, unknown> = {}) => {
+      if (name === "native_http" && String(args.url).includes("/poll-renew")) return new Promise((resolve) => polls.push(resolve));
+      if (name === "secure_store_set" && args.name === "mi_session") sessions.push(JSON.parse(String(args.value)));
+      return nativeInvoke(name, args);
+    };
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { value: { invoke }, configurable: true });
+    new MenuMijiaWindowsApp(element("#app"));
+    await waitFor(() => Boolean(document.querySelector('[data-body-device="fixture-light"]')));
+    assert.match(textOf("[data-mi-expiring]"), /3 天内到期/);
+    await click("#btn-cloud-rescan");
+    await waitFor(() => polls.length === 1);
+    assert.ok(document.querySelector(".cc-scroll-area .cc-renewal-card img"));
+    assert.match(textOf("[data-qr-countdown]"), /30 秒/);
+    await click("#btn-start-qr");
+    await waitFor(() => polls.length === 2);
+
+    const scan = { status: 200, headers: {}, body: JSON.stringify({ userId: settings.miSession.userId, ssecurity: settings.miSession.ssecurity, location: "https://account.xiaomi.com/sts-renew" }) };
+    polls[0]!(scan);
+    await setImmediate();
+    assert.equal(cloud.requests.some((url) => url.includes("/sts-renew")), false, "Refreshed QR attempts cannot replace credentials");
+    polls[1]!(scan);
+    await waitFor(() => sessions.at(-1)?.serviceToken === "renewed" && !document.querySelector(".cc-renewal-card"));
+    assert.ok(sessions.at(-1)!.expiresAt > Date.now() + 3 * 86400_000);
+    assert.equal(document.querySelector("[data-mi-expiring]"), null);
+    assert.equal("miSession" in JSON.parse(localStorage.getItem(key)!), false);
+    assert.match(tile("fixture-light"), /50%/);
+  });
+
+  it("offers renewal without polling when the saved deadline has already passed", async () => {
+    const cloud = cloudFixture([]);
+    const settings = JSON.parse(localStorage.getItem(key)!);
+    settings.miSession.expiresAt = Date.now() - 1;
+    localStorage.setItem(key, JSON.stringify(settings));
+    new MenuMijiaWindowsApp(element("#app"));
+    await setImmediate();
+    assert.match(textOf("[data-cloud-error]"), /登录已过期/);
+    assert.ok(document.querySelector("#btn-cloud-rescan"));
+    await click("#btn-refresh");
+    assert.deepEqual(cloud.requests, []);
+  });
+});
+
+describe("Interface language and temperature units (#52)", () => {
   it("renders the English catalog when English is selected, and remembers it", async () => {
-    seed({ interfaceLanguage: "en" });
+    seedConnectedHome({ interfaceLanguage: "en" });
     new MenuMijiaWindowsApp(element("#app"));
     await setImmediate();
 
@@ -1102,14 +1203,14 @@ describe("Interface language and temperature units (#52)", () => {
   it("follows the OS language when the preference is system", async () => {
     Object.defineProperty(window.navigator, "languages", { value: ["en-US", "en"], configurable: true });
     Object.defineProperty(window.navigator, "language", { value: "en-US", configurable: true });
-    seed({ interfaceLanguage: "system" });
+    seedConnectedHome({ interfaceLanguage: "system" });
     new MenuMijiaWindowsApp(element("#app"));
     await setImmediate();
     assert.match(document.body.textContent ?? "", /All off/);
   });
 
   it("shows °F when the unit is Fahrenheit, and one tap moves exactly one °F", async () => {
-    seed({ interfaceLanguage: "zh-Hans", temperatureUnit: "fahrenheit" });
+    seedConnectedHome({ interfaceLanguage: "zh-Hans", temperatureUnit: "fahrenheit" });
     new MenuMijiaWindowsApp(element("#app"));
     await setImmediate();
 
@@ -1122,7 +1223,7 @@ describe("Interface language and temperature units (#52)", () => {
   });
 
   it("keeps Celsius when the unit is Celsius", async () => {
-    seed({ interfaceLanguage: "zh-Hans", temperatureUnit: "celsius" });
+    seedConnectedHome({ interfaceLanguage: "zh-Hans", temperatureUnit: "celsius" });
     new MenuMijiaWindowsApp(element("#app"));
     await setImmediate();
     assert.match(textOf(".cc-climate"), /25°C/);
@@ -1143,7 +1244,7 @@ describe("Customizable global shortcut (#43)", () => {
     localStorage.setItem(
       "menumijia.windows.settings.v2",
       JSON.stringify({
-        connectionMode: "demo",
+        connectionMode: "xiaomiCloud",
         hasCompletedOnboarding: true,
         interfaceLanguage: "zh-Hans",
       }),
@@ -1207,7 +1308,7 @@ describe("Customizable global shortcut (#43)", () => {
     localStorage.setItem(
       "menumijia.windows.settings.v2",
       JSON.stringify({
-        connectionMode: "demo",
+        connectionMode: "xiaomiCloud",
         hasCompletedOnboarding: true,
         interfaceLanguage: "zh-Hans",
       }),
@@ -1230,17 +1331,15 @@ describe("Customizable global shortcut (#43)", () => {
 
 describe("Smart camera support and live view (#97)", () => {
   it("clicking a camera card opens the live stream window and supports night-shot, hot-hide reopen, timed teardown, motion detection, and undo", async () => {
-    localStorage.setItem("menumijia.windows.settings.v2", JSON.stringify({
-      connectionMode: "demo",
-      hasCompletedOnboarding: true,
-    }));
+    seedConnectedHome({ cameraStreamURLs: { "camera.living_cam": "http://127.0.0.1:1984/api/stream.mjpeg?src=test" } });
     const app = new MenuMijiaWindowsApp(element("#app"));
+    await setImmediate();
     assert.match(tile("camera.living_cam"), /监控中 · 自动夜视 · 侦测开 · 点击看画面/);
 
     // Clicking the camera card body opens the enlarged live camera view modal.
     await click('[data-body-device="camera.living_cam"]');
     assert.ok(document.querySelector(".cc-camera-live-sheet"), "live camera modal should open on click");
-    assert.match(document.body.textContent ?? "", /实时看护小窗预览/);
+    assert.ok(document.querySelector("#cc-camera-live-img"));
 
     // Switch night vision mode inside the live modal and verify undo restores Auto.
     await click('[data-cameranight="camera.living_cam:On"]');
@@ -1255,7 +1354,7 @@ describe("Smart camera support and live view (#97)", () => {
     await click('[data-body-device="camera.living_cam"]');
     const backdropAfterReopen = element(".cc-camera-live-sheet").closest(".cc-sheet-backdrop") as HTMLElement;
     assert.equal(backdropAfterReopen.style.display, "");
-    assert.match(document.body.textContent ?? "", /实时看护小窗预览/);
+    assert.ok(document.querySelector("#cc-camera-live-img"));
 
     // When the keep-alive window expires with nobody watching, the modal is removed
     // entirely (on the real backend that teardown also stops the bridge and asks the
@@ -1276,11 +1375,9 @@ describe("Smart camera support and live view (#97)", () => {
   });
 
   it("persists custom camera stream URLs across restarts, rewrites local go2rtc m3u8 to mjpeg, and wakes sleeping cameras straight into the stream", async () => {
-    localStorage.setItem("menumijia.windows.settings.v2", JSON.stringify({
-      connectionMode: "demo",
-      hasCompletedOnboarding: true,
-    }));
+    seedConnectedHome();
     new MenuMijiaWindowsApp(element("#app"));
+    await setImmediate();
     await click('[data-body-device="camera.living_cam"]');
     await click("#btn-toggle-camera-url");
     const input = element("#camera-stream-url-input") as HTMLInputElement;
@@ -1294,6 +1391,7 @@ describe("Smart camera support and live view (#97)", () => {
     // Re-instantiate the app to verify the saved stream URL survived in localStorage.
     document.body.innerHTML = '<div id="app"></div>';
     new MenuMijiaWindowsApp(element("#app"));
+    await setImmediate();
     await click('[data-body-device="camera.living_cam"]');
     assert.equal(
       (element("#cc-camera-live-img") as HTMLImageElement).getAttribute("src"),
@@ -1579,7 +1677,8 @@ describe("Air purifier support (#98)", () => {
   });
 
   it("reuses the outer popover element and clears is-opening so clicks do not replay the drop-in animation", async () => {
-    startDemo();
+    seedConnectedHome({ haToken: "sample-token" });
+    new MenuMijiaWindowsApp(element("#app"));
     const root = element("#app");
     const initialPopover = element(".cc-popover");
     assert.equal(root.classList.contains("is-opening"), true);
@@ -1590,15 +1689,7 @@ describe("Air purifier support (#98)", () => {
   });
 
   it("displays 0.5°C increments on every single AC step click in Celsius mode", async () => {
-    localStorage.setItem(
-      "menumijia.windows.settings.v2",
-      JSON.stringify({
-        connectionMode: "demo",
-        hasCompletedOnboarding: true,
-        interfaceLanguage: "zh-Hans",
-        temperatureUnit: "celsius",
-      }),
-    );
+    seedConnectedHome({ interfaceLanguage: "zh-Hans", temperatureUnit: "celsius" });
     new MenuMijiaWindowsApp(element("#app"));
     await setImmediate();
 
@@ -1622,7 +1713,7 @@ describe("Air purifier support (#98)", () => {
   });
 
   it("switches between light (daylight) and dark appearance in Settings and via the footer toggle", async () => {
-    startDemo();
+    await startConnectedHome();
     const popover = () => element(".cc-popover");
     const startedLight = popover().classList.contains("scheme-light");
 
@@ -1648,7 +1739,7 @@ describe("Air purifier support (#98)", () => {
   });
 
   it("renders bottom-right corner arc resize handles in layout edit mode and supports drag resizing and tap cycling without reordering (#115)", async () => {
-    startDemo();
+    await startConnectedHome();
     const lightSelector = '[data-tile-id="light.living_ceiling"]';
     element(lightSelector).dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true, clientX: 80, clientY: 80 }));
     await click("[data-start-editing]");
@@ -1717,6 +1808,44 @@ describe("Air purifier support (#98)", () => {
 
 describe("Home Assistant source", () => {
   const fixture = JSON.parse(readFileSync("../Tests/Fixtures/ha_snapshot.json", "utf8"));
+
+  it("changes each relay's icon independently and powers and undoes the original switch entity", async () => {
+    const entities = ["switch.panel_on_left", "switch.panel_right"];
+    const snapshot = {
+      areas: [], devices: [{ id: "panel", name: "墙壁开关" }],
+      entities: entities.map((entity_id) => ({ entity_id, device_id: "panel" })),
+      states: entities.map((entity_id) => ({ entity_id, state: "off", attributes: {} })),
+    };
+    const calls: Array<{ entity_id: string; service: string }> = [];
+    const invoke = async (name: string, args: Record<string, unknown> = {}) => {
+      if (name === "secure_store_get") return args.name === "ha_token" ? "fixture-token" : null;
+      if (name === "ha_snapshot") return snapshot;
+      if (name === "ha_execute") calls.push(args.command as (typeof calls)[number]);
+      return null;
+    };
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { value: { invoke }, configurable: true });
+    localStorage.setItem("menumijia.windows.settings.v2", JSON.stringify({ connectionMode: "homeAssistant", haBaseURL: "http://localhost:8123", hasCompletedOnboarding: true }));
+    new MenuMijiaWindowsApp(element("#app"));
+    const right = '[data-body-device="switch.panel_right"]';
+    await waitFor(() => Boolean(document.querySelector(right)));
+    assert.equal(document.querySelector('[data-expand-device="switch.panel_right"]'), null);
+    const card = '[data-toggle-device="switch.panel_right"]';
+    const originalIcon = element(card).innerHTML;
+    element('[data-tile-id="switch.panel_right"]').dispatchEvent(new dom.MouseEvent("contextmenu", { bubbles: true }) as unknown as Event);
+    await click("[data-start-editing]");
+    const selector = '[data-ha-switch-type="switch.panel_right"]';
+    const select = element(selector) as HTMLSelectElement;
+    select.value = "fan";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    assert.notEqual(element(card).innerHTML, originalIcon);
+    assert.equal((element('[data-ha-switch-type="panel"]') as HTMLSelectElement).value, "light");
+    const saved = JSON.parse(localStorage.getItem("menumijia.windows.settings.v2")!);
+    assert.deepEqual(saved.haSwitchTypes, { "http://localhost:8123|switch.panel_right": "fan" });
+    await click("#btn-done-editing");
+    await click(right);
+    await click("#btn-undo");
+    assert.deepEqual(calls.map(({ entity_id, service }) => [entity_id, service]), [[entities[1], "turn_on"], [entities[1], "turn_off"]]);
+  });
   function startHA(failedSnapshot = false, cached = failedSnapshot, token = "controlled-token"): { calls: string[]; failCommand: () => void } {
     const calls: string[] = [];
     let rejectCommand = false;
@@ -1828,7 +1957,7 @@ describe("Home Assistant source", () => {
   it("cleans old camera bearer URLs from current and legacy settings copies on startup and later writes", async () => {
     const snapshot = structuredClone(fixture);
     snapshot.states.push({ entity_id: "camera.front", state: "idle", attributes: { entity_picture: "/api/camera_proxy/camera.front?token=old-camera-bearer" } });
-    const settings = { connectionMode: "demo", hasCompletedOnboarding: true, cachedHAHome: { identity: homeAssistantIdentity("http://localhost:8123", "account"), home: HomeAssistantSynthesizer.synthesize(snapshot) } };
+    const settings = { connectionMode: "xiaomiCloud", hasCompletedOnboarding: true, cachedHAHome: { identity: homeAssistantIdentity("http://localhost:8123", "account"), home: HomeAssistantSynthesizer.synthesize(snapshot) } };
     const credentialWrites: unknown[] = [];
     const invoke = async (name: string, args: Record<string, unknown> = {}) => {
       if (name === "secure_store_set") credentialWrites.push(args);
@@ -1973,7 +2102,7 @@ describe("Home Assistant source", () => {
     await waitFor(() => (document.body.textContent ?? "").includes("Home Assistant disconnected"));
     assert.equal(document.querySelectorAll("[data-body-device]").length,0);
   });
-  it("does not apply an old HA snapshot after switching to demo", async () => {
+  it("does not apply an old HA snapshot after switching to Xiaomi Cloud", async () => {
     let complete: (value: unknown) => void = () => assert.fail("Snapshot has not started");
     let snapshots = 0;
     const invoke = async (name: string, args: Record<string, unknown> = {}) => {
@@ -1988,12 +2117,12 @@ describe("Home Assistant source", () => {
     await click("#btn-refresh");
     assert.equal(snapshots,1);
     await click("#btn-settings");
-    await click('[data-conn-mode="demo"]');
+    await click('[data-conn-mode="xiaomiCloud"]');
     complete(fixture);
     await setImmediate();
     await click("#btn-close-settings");
     assert.equal(document.querySelector('[data-body-device="study-light"]'),null);
-    assert.ok(document.querySelector('[data-body-device="light.living_ceiling"]'));
+    assert.equal(document.querySelectorAll("[data-body-device]").length, 0);
     assert.equal(snapshots,1);
   });
   it("patches HA value-only refreshes without replacing focused controls", async () => {

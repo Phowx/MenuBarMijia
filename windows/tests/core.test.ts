@@ -35,9 +35,11 @@ import {
   maskedMiUserId,
   miApiBaseURL,
   miCloudRegionLabel,
+  miSessionExpiry,
   normalizeMiCloudRegion,
   parseMiotDeviceSpec,
   parseMiotInstanceIndex,
+  type HttpResponse,
   type MiotDeviceSpec,
 } from "../src/core/miCloudClient.js";
 import {
@@ -392,6 +394,28 @@ describe("MiAccountLogin", () => {
     assert.equal(session.userId, "1234567890");
     assert.equal(maskedMiUserId(session.userId), "12****90");
     assert.equal(session.serviceToken, "tok123");
+    assert.equal(miSessionExpiry(session), "valid");
+  });
+
+  it("uses the service cookie's own expiry and retains it in the credential vault format", async () => {
+    const ticket = { loginURL: "https://account.xiaomi.com/login", qrImageURL: "https://account.xiaomi.com/qr", longPollURL: "https://account.xiaomi.com/poll", timeout: 30 };
+    const expires = "Wed, 07 Jan 2037 10:00:00 GMT";
+    const loginWithCookie = (header: string) => new MiAccountLogin(async (req): Promise<HttpResponse> => req.url === ticket.longPollURL
+      ? { status: 200, headers: {}, body: JSON.stringify({ userId: "fixture-user", ssecurity: "AQID", passToken: "legacy-pass", location: "https://sts.api.io.mi.com/sts" }) }
+      : { status: 200, headers: { "set-cookie": header }, body: "" }).waitForScan(ticket);
+
+    const dated = await loginWithCookie(`other=1; Max-Age=0, serviceToken=current; Expires=${expires}\nlast=2; Max-Age=5`);
+    assert.equal(dated.expiresAt, Date.parse(expires));
+    assert.deepEqual(parseMiSession(serializeMiSession(dated)), { ...dated, passToken: "" });
+    const threeDays = 3 * 24 * 60 * 60 * 1000;
+    assert.equal(miSessionExpiry(dated, dated.expiresAt! - threeDays - 1), "valid");
+    assert.equal(miSessionExpiry(dated, dated.expiresAt! - threeDays), "expiringSoon");
+    assert.equal(miSessionExpiry(dated, dated.expiresAt!), "expired");
+    const before = Date.now();
+    const maxAge = await loginWithCookie(`serviceToken=current; Expires=${expires}; Max-Age=60`);
+    assert.ok(maxAge.expiresAt! >= before + 60_000 && maxAge.expiresAt! <= Date.now() + 60_000);
+    const undated = await loginWithCookie("serviceToken=current; Expires=bad, other=1; Max-Age=0");
+    assert.equal(undated.expiresAt, undefined);
   });
 });
 
@@ -2243,6 +2267,37 @@ describe("Habit-aware ambient summary (#113)", () => {
 describe("Home Assistant snapshot boundary", () => {
   const fixture = JSON.parse(readFileSync(resolve("../Tests/Fixtures/ha_snapshot.json"), "utf8"));
   const regressions = JSON.parse(readFileSync(resolve("../Tests/Fixtures/ha_regressions.json"), "utf8"));
+
+  it("splits switch channels, preserves the primary layout ID, and excludes auxiliary and hidden entities", () => {
+    const channels = ["switch.panel_on_left", "switch.panel_right", "switch.panel_middle"];
+    const snapshot = {
+      areas: [{ area_id: "kitchen", name: "厨房" }],
+      devices: [{ id: "panel", name: "三路开关", model: "relay" }],
+      entities: [
+        ...channels.map((entity_id, index) => ({ entity_id, device_id: "panel", area_id: index === 1 ? "kitchen" : null })),
+        { entity_id: "switch.panel_indicator", device_id: "panel" },
+        { entity_id: "switch.panel_disabled", device_id: "panel", disabled_by: "user" },
+        { entity_id: "switch.detached_hidden", hidden_by: "user" },
+        { entity_id: "sensor.panel_temperature", device_id: "panel" },
+      ],
+      states: [
+        ...channels.map((entity_id, index) => ({ entity_id, state: index === 1 ? "unavailable" : "off", attributes: { friendly_name: `通道 ${index + 1}` } })),
+        ...["switch.panel_indicator", "switch.panel_disabled", "switch.detached_hidden"].map((entity_id) => ({ entity_id, state: "on", attributes: {} })),
+        { entity_id: "sensor.panel_temperature", state: "24", attributes: { device_class: "temperature" } },
+      ],
+    };
+    const home = HomeAssistantSynthesizer.synthesize(snapshot);
+    assert.deepEqual(home.devices.map((dev) => [dev.id, dev.kind.kind === "light" && dev.kind.entityId]), [
+      ["panel", channels[0]], [channels[2], channels[2]], [channels[1], channels[1]],
+    ]);
+    const right = home.devices.at(-1)!;
+    assert.equal(right.roomName, "厨房");
+    assert.equal(right.isOnline, false);
+    assert.equal(right.name, "通道 2");
+    assert.deepEqual(HomeAssistantSynthesizer.synthesize({ ...snapshot, entities: [...snapshot.entities].reverse() }).devices, home.devices);
+    assert.deepEqual(haServiceCall({ kind: "setLightPower", entityId: channels[2]!, isOn: true }), { domain: "switch", service: "turn_on", entity_id: channels[2], data: {} });
+    assert.throws(() => haServiceCall({ kind: "setLightBrightness", entityId: channels[2]!, percent: 20 }), /only supports power/);
+  });
   it("honors explicit outlet metadata when its power entity has an auxiliary-looking name", () => {
     const snapshot = structuredClone(fixture);
     snapshot.devices.push({ id: "renamed-outlet", name: "书房插座", model: "cuco.plug.v3" });

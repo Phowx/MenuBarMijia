@@ -9,7 +9,7 @@ import type {
   IntentPlan,
   SmartDevice,
 } from "./models.js";
-import { isDeviceActiveOn } from "./models.js";
+import { isDeviceActiveOn, isSwitchLight } from "./models.js";
 
 // MARK: - Spoken Delay & Undo Phrases
 
@@ -125,16 +125,16 @@ export const IntentValidator = {
         return null;
       }
       case "brightness": {
-        if (k.kind !== "light") return null;
+        if (k.kind !== "light" || isSwitchLight(k)) return null;
         return { kind: "brightness", percent: Math.max(1, Math.min(100, Math.round(op.percent))) };
       }
       case "brightnessStep": {
-        if (k.kind !== "light") return null;
+        if (k.kind !== "light" || isSwitchLight(k)) return null;
         const base = k.isOn ? (k.brightnessPercent ?? 50) : 0;
         return { kind: "brightness", percent: Math.max(1, Math.min(100, Math.round(base + op.delta))) };
       }
       case "colorTemperature": {
-        if (k.kind !== "light") return null;
+        if (k.kind !== "light" || isSwitchLight(k)) return null;
         return {
           kind: "colorTemperature",
           kelvin: Math.max(k.minKelvin, Math.min(k.maxKelvin, Math.round(op.kelvin))),
@@ -258,11 +258,11 @@ export const IntentValidator = {
         return [];
       }
       case "brightness":
-        return k.kind === "light" ? [{ kind: "setLightBrightness", entityId: k.entityId, percent: op.percent }] : [];
+        return k.kind === "light" && !isSwitchLight(k) ? [{ kind: "setLightBrightness", entityId: k.entityId, percent: op.percent }] : [];
       case "colorTemperature":
-        return k.kind === "light" ? [{ kind: "setLightColorTemp", entityId: k.entityId, kelvin: op.kelvin }] : [];
+        return k.kind === "light" && !isSwitchLight(k) ? [{ kind: "setLightColorTemp", entityId: k.entityId, kelvin: op.kelvin }] : [];
       case "lightEffect":
-        return k.kind === "light" ? [{ kind: "setLightEffect", entityId: k.entityId, effect: op.effect }] : [];
+        return k.kind === "light" && !isSwitchLight(k) ? [{ kind: "setLightEffect", entityId: k.entityId, effect: op.effect }] : [];
       case "hvacMode":
         return k.kind === "climate" ? [{ kind: "setClimateMode", entityId: k.entityId, hvacMode: op.mode }] : [];
       case "targetTemperature":
