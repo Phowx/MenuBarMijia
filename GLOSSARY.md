@@ -19,10 +19,10 @@ _Avoid_: Device（设备）、Card（卡片）
 _Avoid_: Data mapping（数据映射）、Parsing（解析）
 
 **HomeBackend（连接后端）**：
-`HomeStore` 当前选用的数据源：Home Assistant（`HAWebSocketProvider`）、米家云（`MiCloudProvider`）或离线演示（`DemoHomeProvider`）。macOS 当前实现为单源切换，不包含 ADR-0008 描述的双源合并。LG 电视局域网连接是独立的可选控制通道。
+`HomeStore` 当前选用的数据源：Home Assistant（`HAWebSocketProvider`）或米家云（`MiCloudProvider`）。macOS 当前实现为单源切换，不包含 ADR-0008 描述的双源合并。
 
 **MiSession（米家云端会话）**：
-通过小米账号二维码扫码登录获取并持久化在钥匙串中的会话凭证（含 `userId`、`ssecurity`、`serviceToken` 与区域），用于签名与加解密 `/app/*` 请求。这里的 RC4 是小米云 `api.io.mi.com` 私有接口的**传输层**加密（`MIOT-ENCRYPT-ALGORITHM: ENCRYPT-RC4`），不是端到端加密：指令与状态经小米服务器中转，服务器可读明文。
+通过小米账号二维码扫码登录获取并持久化在钥匙串中的会话凭证（含 `userId`、`ssecurity`、`serviceToken` 、区域与可选到期时间），用于签名与加解密 `/app/*` 请求。这里的 RC4 是小米云 `api.io.mi.com` 私有接口的**传输层**加密（`MIOT-ENCRYPT-ALGORITHM: ENCRYPT-RC4`），不是端到端加密：指令与状态经小米服务器中转，服务器可读明文。
 _Avoid_: Token（令牌）、Cookie（网页凭据）、End-to-end encryption（端到端加密）
 
 **MiotSpec（MIoT 设备规格）**：
@@ -60,7 +60,7 @@ _Avoid_: Local scene（本地场景）、Custom script（自定义脚本）
 _Avoid_: All devices（全部设备）
 
 **IntentPlan（操作计划）**：
-用户界面或系统自动化提供的结构化设备操作列表（`[DeviceIntent]`）及反馈标题。`HomeStore+Actions` 校验设备能力，按设备并发下发，维护乐观状态、失败回滚及撤销逆操作。不解析文字或语音，也不调用模型。
+由明确的用户操作产生的结构化设备操作列表（`[DeviceIntent]`）及反馈标题。`HomeStore+Actions` 校验设备能力，按设备并发下发，维护乐观状态、失败回滚及撤销逆操作。不解析文字或语音，也不调用模型。
 
 
 **RetiredTimer（旧版定时记录）**：

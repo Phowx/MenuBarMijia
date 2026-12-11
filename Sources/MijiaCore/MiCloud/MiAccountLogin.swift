@@ -22,13 +22,15 @@ public struct MiSession: Codable, Equatable, Sendable {
     public var ssecurity: String
     public var serviceToken: String
     public var region: String
+    public var expiresAt: Date?
 
-    public init(userId: String, cUserId: String, ssecurity: String, serviceToken: String, region: String = "cn") {
+    public init(userId: String, cUserId: String, ssecurity: String, serviceToken: String, region: String = "cn", expiresAt: Date? = nil) {
         self.userId = userId
         self.cUserId = cUserId
         self.ssecurity = ssecurity
         self.serviceToken = serviceToken
         self.region = region
+        self.expiresAt = expiresAt
     }
 
     /// `12****89` style mask so the UI can show which account is signed in without exposing the full id.
@@ -146,8 +148,9 @@ public struct MiAccountLogin: Sendable {
             userId: scanned!.userId,
             cUserId: scanned!.cUserId,
             ssecurity: scanned!.ssecurity,
-            serviceToken: token,
-            region: region
+            serviceToken: token.value,
+            region: region,
+            expiresAt: token.expiresAt
         )
     }
 
@@ -174,14 +177,14 @@ public struct MiAccountLogin: Sendable {
         )
     }
 
-    private func fetchServiceToken(location: URL) async throws -> String {
+    private func fetchServiceToken(location: URL) async throws -> (value: String, expiresAt: Date?) {
         var url = location
         for _ in 0..<5 {
             var req = URLRequest(url: url)
             req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
             let (_, http) = try await redirectlessTransport.send(req)
-            if let token = Self.cookie(named: "serviceToken", in: http, url: url) {
-                return token
+            if let cookie = Self.serviceTokenCookie(in: http, url: url) {
+                return cookie
             }
             guard (300...399).contains(http.statusCode),
                   let next = http.value(forHTTPHeaderField: "Location").flatMap({ URL(string: $0, relativeTo: url) }) else {
@@ -192,13 +195,72 @@ public struct MiAccountLogin: Sendable {
         throw MiLoginError.missingServiceToken
     }
 
-    static func cookie(named name: String, in response: HTTPURLResponse, url: URL) -> String? {
+    static func serviceTokenCookie(in response: HTTPURLResponse, url: URL, now: Date = Date()) -> (value: String, expiresAt: Date?)? {
         var fields: [String: String] = [:]
         for (k, v) in response.allHeaderFields {
             if let ks = k as? String, let vs = v as? String { fields[ks] = vs }
         }
-        return HTTPCookie.cookies(withResponseHeaderFields: fields, for: url)
-            .first { $0.name == name && !$0.value.isEmpty }?.value
+        guard let cookie = HTTPCookie.cookies(withResponseHeaderFields: fields, for: url)
+            .first(where: { $0.name == "serviceToken" && !$0.value.isEmpty }) else { return nil }
+        let expiry = parseSetCookieExpiry(named: cookie.name, in: response, now: now)
+        return (cookie.value, expiry ?? cookie.expiresDate)
+    }
+
+    // Ported from MenuBarHome #181, including merged Set-Cookie headers with Expires dates.
+    static func parseSetCookieExpiry(named name: String, in response: HTTPURLResponse, now: Date = Date()) -> Date? {
+        var rawHeaders: [String] = []
+        for (k, v) in response.allHeaderFields {
+            guard let ks = k as? String, ks.caseInsensitiveCompare("Set-Cookie") == .orderedSame,
+                  let vs = v as? String else { continue }
+            let separated = vs.replacingOccurrences(of: #",\s*(?=[^;,=\s]+=)"#, with: "\n", options: .regularExpression)
+            rawHeaders.append(contentsOf: separated.components(separatedBy: "\n"))
+        }
+        for header in rawHeaders {
+            let parts = header.split(separator: ";").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            guard let first = parts.first,
+                  let eq = first.firstIndex(of: "="),
+                  first[..<eq].trimmingCharacters(in: .whitespaces) == name else {
+                continue
+            }
+            var maxAgeSeconds: Int?
+            var expiresDate: Date?
+            for attr in parts.dropFirst() {
+                guard let attrEq = attr.firstIndex(of: "=") else { continue }
+                let attrName = attr[..<attrEq].trimmingCharacters(in: .whitespaces).lowercased()
+                let attrVal = attr[attr.index(after: attrEq)...].trimmingCharacters(in: .whitespaces)
+                if attrName == "max-age", let secs = Int(attrVal) {
+                    maxAgeSeconds = secs
+                } else if attrName == "expires", let parsed = parseHTTPDate(String(attrVal)) {
+                    expiresDate = parsed
+                }
+            }
+            if let secs = maxAgeSeconds {
+                return secs <= 0 ? now : now.addingTimeInterval(TimeInterval(secs))
+            }
+            if let expiresDate {
+                return expiresDate
+            }
+        }
+        return nil
+    }
+
+    private static func parseHTTPDate(_ raw: String) -> Date? {
+        let formats = [
+            "EEE, dd MMM yyyy HH:mm:ss zzz",
+            "EEEE, dd-MMM-yy HH:mm:ss zzz",
+            "EEE MMM d HH:mm:ss yyyy",
+            "EEE, dd-MMM-yyyy HH:mm:ss zzz"
+        ]
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        for format in formats {
+            formatter.dateFormat = format
+            if let date = formatter.date(from: raw) {
+                return date
+            }
+        }
+        return nil
     }
 }
 

@@ -401,7 +401,6 @@ private struct GeneralSettingsTab: View {
                     }
                 }
 
-                AutomationSettingsSection(store: store)
                 EnergySettingsSection(store: store)
 
                 if !store.hiddenDevices.isEmpty {
@@ -493,9 +492,7 @@ private struct ConnectionSettingsTab: View {
                 }
                 SettingsSection(title: L10n.tr("连接配置", "Connection")) {
                     HStack {
-                        Text(store.homeBackend == .demo
-                             ? L10n.tr("当前为演示模式", "Demo mode is active")
-                             : L10n.tr("选择数据源", "Data source"))
+                        Text(L10n.tr("选择数据源", "Data source"))
                             .font(.system(size: DesignTokens.TypeSize.caption))
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -523,15 +520,6 @@ private struct ConnectionSettingsTab: View {
                     .labelsHidden()
                     .controlSize(.regular)
 
-                    if store.homeBackend == .demo {
-                        Text(L10n.tr(
-                            "演示模式使用内置虚拟设备，完全离线。选择「米家云端直连」或「Home Assistant」即可切回真实账号。",
-                            "Demo mode uses built-in virtual devices and never touches the network. Choose Xiaomi Cloud or Home Assistant to switch back."
-                        ))
-                        .font(.system(size: DesignTokens.TypeSize.caption))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    }
 
                     if store.homeBackend == .homeAssistant {
                         VStack(alignment: .leading, spacing: 4) {
@@ -628,9 +616,6 @@ private struct ConnectionSettingsTab: View {
                     }
                 }
 
-                if store.homeBackend != .demo {
-                    LGWebOSSettingsSection(store: store)
-                }
             }
             .padding(14)
         }
@@ -653,7 +638,6 @@ private struct ConnectionSettingsTab: View {
     }
 
     private var connectionBadgeText: String {
-        if store.homeBackend == .demo { return L10n.tr("● 离线演示", "● Offline Demo") }
         switch store.connectionStatus {
         case .connected: return L10n.tr("● 已连接", "● Connected")
         case .connecting: return L10n.tr("● 连接中…", "● Connecting…")
@@ -662,7 +646,6 @@ private struct ConnectionSettingsTab: View {
     }
 
     private var connectionBadgeColor: Color {
-        if store.homeBackend == .demo { return .secondary }
         switch store.connectionStatus {
         case .connected: return .green
         case .connecting: return .orange
@@ -775,8 +758,8 @@ private struct PrivacySettingsTab: View {
 
                 SettingsSection(title: L10n.tr("未能显示在面板的设备", "Devices Not Shown in the Panel")) {
                     Text(L10n.tr(
-                        "扫描当前账号的原始设备列表，找出被跳过的设备与原因。米家首次扫描会按型号拉取规格，可能需要几十秒；演示模式没有跳过项。",
-                        "Scans the raw device registry for devices the panel skipped, with the reason. The first Mi Cloud scan loads per-model specs and may take a while; demo mode has none."
+                        "扫描当前账号的原始设备列表，找出被跳过的设备与原因。米家首次扫描会按型号拉取规格，可能需要几十秒。",
+                        "Scans the raw device registry for devices the panel skipped, with the reason. The first Mi Cloud scan loads per-model specs and may take a while."
                     ))
                     .font(.system(size: DesignTokens.TypeSize.caption))
                     .foregroundStyle(.secondary)
@@ -835,7 +818,6 @@ private struct PrivacySettingsTab: View {
 
                 SettingsSection(title: L10n.tr("隐私", "Privacy")) {
                     privacyBullet(L10n.tr("诊断报告不含设备 ID、令牌、服务器地址或账号信息。", "Diagnostics never include device IDs, tokens, server addresses or account info."))
-                    privacyBullet(L10n.tr("演示模式完全离线，不发起任何网络请求。", "Demo mode is fully offline and sends no requests."))
                     privacyBullet(L10n.tr("最近错误只记录次数与时间，不保存错误原文。", "Recent errors are counted by time only; the raw text is not stored."))
                 }
             }
@@ -932,11 +914,6 @@ private struct AboutSettingsTab: View {
 
                         Spacer()
 
-                        if store.homeBackend == .demo {
-                            Text(L10n.tr("演示模式", "Demo Mode"))
-                                .font(.system(size: DesignTokens.TypeSize.caption, weight: .semibold))
-                                .foregroundStyle(.orange)
-                        }
                     }
 
                     Link(L10n.tr("项目主页", "Repository"), destination: URL(string: "https://github.com/Phowx/MenuBarMijia")!)
@@ -973,140 +950,6 @@ private struct AboutSettingsTab: View {
             }
             .padding(14)
         }
-    }
-}
-
-// MARK: - LG webOS
-
-struct LGWebOSSettingsSection: View {
-    let store: HomeStore
-    @State private var isEnabled: Bool = false
-    @State private var hostDraft: String = ""
-    @State private var macDraft: String = ""
-    @State private var isScanning: Bool = false
-    @State private var confirmsTrustReset = false
-
-    var body: some View {
-        let _ = store.effectiveLanguage
-        let isPaired = !store.lgConfig.clientKey.isEmpty
-        let hasHost = !hostDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        SettingsSection(title: L10n.tr("LG webOS 电视局域网直连", "LG webOS TV Direct LAN")) {
-            HStack {
-                Spacer()
-                Text(isPaired
-                     ? L10n.tr("● 已配对密钥", "● Paired")
-                     : (isEnabled
-                        ? (hasHost ? L10n.tr("● 待电视确认", "● Awaiting TV Prompt") : L10n.tr("● 待填电视 IP", "● Enter TV IP"))
-                        : L10n.tr("● 已停用", "● Disabled")))
-                    .font(.system(size: DesignTokens.TypeSize.caption, weight: .medium))
-                    .foregroundStyle(isPaired ? .green : (isEnabled ? .orange : .secondary))
-            }
-
-            HStack {
-                Text(L10n.tr("启用 LG 电视局域网直连 (SSAP + WoL)", "Enable LG TV LAN Control (SSAP + WoL)"))
-                    .font(.system(size: DesignTokens.TypeSize.body))
-                Spacer()
-                Toggle(L10n.tr("启用 LG 电视局域网直连", "Enable LG TV Direct LAN"), isOn: $isEnabled)
-                    .labelsHidden()
-                    .toggleStyle(.glass)
-                    .controlSize(.regular)
-                    .onChange(of: isEnabled) { _, newValue in
-                        var next = store.lgConfig
-                        next.isEnabled = newValue
-                        next.host = hostDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                        next.macAddress = macDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                        store.updateLGWebOSConfig(next)
-                    }
-            }
-
-            if isEnabled {
-                HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(L10n.tr("局域网 IP", "LAN IP"))
-                            .font(.system(size: DesignTokens.TypeSize.caption))
-                            .foregroundStyle(.secondary)
-                        TextField(L10n.tr("如 192.168.1.50", "e.g. 192.168.1.50"), text: $hostDraft)
-                            .textFieldStyle(.roundedBorder)
-                            .controlSize(.regular)
-                            .font(.system(size: DesignTokens.TypeSize.body, design: .monospaced))
-                    }
-
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(L10n.tr("MAC 地址 (Wake-on-LAN)", "MAC Address (Wake-on-LAN)"))
-                            .font(.system(size: DesignTokens.TypeSize.caption))
-                            .foregroundStyle(.secondary)
-                        TextField(L10n.tr("如 AA:BB:CC:DD:EE:FF", "e.g. AA:BB:CC:DD:EE:FF"), text: $macDraft)
-                            .textFieldStyle(.roundedBorder)
-                            .controlSize(.regular)
-                            .font(.system(size: DesignTokens.TypeSize.body, design: .monospaced))
-                    }
-                }
-
-                HStack {
-                    Button(isScanning ? L10n.tr("扫描中…", "Scanning…") : L10n.tr("扫描局域网电视", "Scan LAN TV")) {
-                        isScanning = true
-                        Task {
-                            let found = await store.discoverLGWebOSTVs(hostHint: hostDraft)
-                            isScanning = false
-                            if let first = found.first {
-                                hostDraft = first.host
-                                store.showToast(L10n.tr(
-                                    "已发现：\(first.friendlyName) (\(first.host))",
-                                    "Found: \(first.friendlyName) (\(first.host))"
-                                ))
-                            } else {
-                                store.showToast(
-                                    L10n.tr("未扫描到开机状态的 LG 电视", "No powered-on LG TV found on LAN"),
-                                    isError: true
-                                )
-                            }
-                        }
-                    }
-                    .buttonStyle(PillActionButtonStyle())
-                    .disabled(isScanning)
-
-                    Button(L10n.tr("发起电视配对", "Pair TV")) {
-                        saveDrafts()
-                        store.triggerLGWebOSPairing()
-                    }
-                    .buttonStyle(PillActionButtonStyle())
-
-                    Button(L10n.tr("重新信任电视", "Trust TV Again")) {
-                        confirmsTrustReset = true
-                    }
-                    .buttonStyle(PillActionButtonStyle())
-                    .alert(L10n.tr("清除已保存的电视身份？", "Clear the saved TV identity?"), isPresented: $confirmsTrustReset) {
-                        Button(L10n.tr("取消", "Cancel"), role: .cancel) {}
-                        Button(L10n.tr("重新配对", "Pair Again"), role: .destructive) {
-                            saveDrafts()
-                            store.resetLGWebOSTrustAndPair()
-                        }
-                    } message: {
-                        Text(L10n.tr("请先核对电视 IP。确认后将清除旧证书和配对密钥，下次连接会信任新的证书，并要求在电视上重新确认。", "Verify the TV IP first. This clears the saved certificate and pairing key, trusts the certificate on the next connection, and requires confirmation on the TV."))
-                    }
-
-                    Spacer()
-
-                    Button(L10n.tr("保存配置", "Save")) {
-                        saveDrafts()
-                    }
-                    .buttonStyle(PillActionButtonStyle(isSelected: true, tintColor: .accentColor))
-                }
-            }
-        }
-        .onAppear {
-            isEnabled = store.lgConfig.isEnabled
-            hostDraft = store.lgConfig.host
-            macDraft = store.lgConfig.macAddress
-        }
-    }
-
-    private func saveDrafts() {
-        var next = store.lgConfig
-        next.isEnabled = isEnabled
-        next.host = hostDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        next.macAddress = macDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        store.updateLGWebOSConfig(next)
     }
 }
 

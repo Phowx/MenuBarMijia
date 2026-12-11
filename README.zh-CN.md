@@ -12,19 +12,19 @@ macOS 14+ · Swift 6 · Apple Silicon 与 Intel · MIT
   <img src="docs/assets/personal/panel.png" width="376" alt="当前 macOS 面板：设备卡片、搜索、设置、退出和右下角缩放柄">
 </p>
 
-*截图使用内置演示设备，展示本分支当前界面。*
+*截图使用测试设备数据。*
 
 本 fork 面向 macOS 本机自用维护，已移除文字指令、语音、云端 AI、情绪球、推荐和习惯学习。仓库保留的独立 Windows 实现与历史文档未同步进行这次功能裁剪，其功能描述不代表当前 macOS 版本。
 
 ## 保留功能
 
-- 米家云端扫码登录、Home Assistant 或离线演示，三种后端切换使用。
+- 米家云扫码登录或连接 Home Assistant，可切换两种后端。
 - 按房间浏览，收藏、自定义分组、排序、设备别名和卡片尺寸。面板支持边缘或右下角拖拽缩放，并记住宽高。
 - 灯光、空调、风扇、净化器、插座等设备控制；具体能力取决于后端和设备型号。
+- Home Assistant 普通开关默认显示为灯。编辑布局时可点击卡片右上角的图标，改为风扇、开关或插座。
 - 设备名、房间、完整拼音及拼音首字母搜索。
 - 场景、批量关闭、快捷动作与撤销；批量操作横幅消失后，十分钟内仍可点击撤销。
 - 温湿度历史、电量统计和设备提醒。
-- 锁屏、唤醒和外接显示器变化触发的系统自动化。
 - 系统快捷指令中的设备切换、场景执行、温湿度查询。
 - `menumijia://toggle?device=<id>` 和 `menumijia://scene?name=<name>`；外部控制默认需要确认。
 
@@ -39,7 +39,7 @@ macOS 14+ · Swift 6 · Apple Silicon 与 Intel · MIT
 
 macOS 14 及以上，Apple Silicon 或 Intel。
 
-在设置中选择米家云直连并使用米家 App 扫码，或填写自己的 Home Assistant 地址与长期访问令牌。米家控制经小米云中转，需要联网；当前没有通用 miIO 局域网直连。米家会话过期后需要重新扫码。
+在设置中选择米家云直连并使用米家 App 扫码，或填写自己的 Home Assistant 地址与长期访问令牌。米家控制经小米云中转，需要联网；当前没有通用 miIO 局域网直连。如果小米提供授权到期时间，面板会提前 3 天提醒。点「重新扫码」即可在面板内续签。
 
 | 操作 | 按键 |
 | --- | --- |
@@ -57,7 +57,7 @@ macOS 14 及以上，Apple Silicon 或 Intel。
 
 旧文字定时任务已停止调度，不会自动执行。记录保留在设置中的“旧版定时任务已停用”，可查看并确认清理；不可解析的记录同样保留。
 
-旧助手偏好、习惯和 API Key 会按指定范围清理，不删除设备账号或布局。账号会话、HA Token 和 LG 配对凭据继续存于 macOS 钥匙串。
+旧助手偏好、习惯和 API Key 会按指定范围清理，不删除设备账号或布局。账号会话和 HA Token 继续存于 macOS 钥匙串。旧演示选项会切换到已有的米家连接或 Home Assistant 设置流程。内置自动化与 LG webOS 直连已移除。
 
 ## 本地构建
 
@@ -81,7 +81,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer bash scripts/build_app.
 
 ## 工程结构
 
-- `Sources/MenuBarMijiaApp/`：SwiftUI / AppKit 界面、热键、通知、系统自动化。
+- `Sources/MenuBarMijiaApp/`：SwiftUI / AppKit 界面、热键和通知。
 - `Sources/MijiaCore/`：设备模型、后端、结构化动作执行、撤销、历史、凭据。
 - `Tests/`：Swift 单元测试、原生交互测试、界面快照及共享设备语料。
 - `windows/`：保留的独立 Windows 实现；本轮 macOS 功能裁剪没有同步修改 Windows。

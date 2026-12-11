@@ -351,7 +351,7 @@ struct SensorCardView: View {
             } else if let store {
                 let hasCloud = store.sensorHistory.hasCloudHistory(forDevice: device.id)
                 Text(hasCloud
-                    ? (store.homeBackend == .demo ? L10n.tr("演示曲线", "Demo") : L10n.tr("云端+本机", "Cloud + Local"))
+                    ? L10n.tr("云端+本机", "Cloud + Local")
                     : L10n.tr("本机记录", "Local"))
                     .font(.system(size: DesignTokens.TypeSize.caption, weight: .medium))
                     .foregroundStyle(muted.opacity(0.85))

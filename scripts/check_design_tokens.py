@@ -6,9 +6,9 @@ import sys
 
 root = Path(__file__).resolve().parent.parent
 surfaces = (
-    'AutomationSettingsSection', 'ClimatePanelModule',
+    'ClimatePanelModule',
     'ControlCenterPanel', 'DeviceCardView', 'EnergySettingsSection',
-    'HotkeyShortcutRecorder', 'MiAccountSection', 'SensorCardView',
+    'HotkeyShortcutRecorder', 'MiAccountSection', 'MiQRSignInView', 'SensorCardView',
     'SettingsWindowView', 'SettingsCategoryPicker', 'ThemeAndMotion', 'PanelDesign',
 )
 rules = (
@@ -27,7 +27,7 @@ for name in surfaces:
         if line.lstrip().startswith('//'):
             continue
         settings_control = name in {
-            'SettingsWindowView', 'MiAccountSection', 'AutomationSettingsSection',
+            'SettingsWindowView', 'MiAccountSection', 'MiQRSignInView',
             'EnergySettingsSection',
         }
         if settings_control and re.search(r'\.controlSize\(\.(?:small|mini)\)', line):

@@ -87,7 +87,8 @@ extension HomeStore {
     }
 
     public var menuBarSymbolName: String {
-        activeDeviceCount > 0 ? "house.fill" : "house"
+        if miSessionExpiryState() == .expired { return "house.slash" }
+        return activeDeviceCount > 0 ? "house.fill" : "house"
     }
 
     public var menuBarText: String? {

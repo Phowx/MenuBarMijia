@@ -22,6 +22,8 @@ public actor MiCloudProvider: HomeProvider {
     private var continuation: AsyncStream<HomeProviderEvent>.Continuation?
     private var loopTask: Task<Void, Never>?
     private var api: (any MiCloudAPI)?
+    private var sessionExpiresAt: Date?
+    private var sessionRejected = false
     private var pendingCameraReleases: [String: Task<Void, Never>] = [:]
 
     private var devices: [MiDeviceRecord] = []
@@ -83,6 +85,7 @@ public actor MiCloudProvider: HomeProvider {
     }
 
     public func refreshNow() async {
+        guard !sessionRejected else { return }
         guard let api else {
             restartLoop()
             return
@@ -105,6 +108,8 @@ public actor MiCloudProvider: HomeProvider {
         do {
             guard let loaded = try sessionLoader() else { throw MiCloudError.notLoggedIn }
             session = loaded
+            sessionExpiresAt = session.expiresAt
+            try checkSessionExpiry()
         } catch {
             api = nil
             report(error)
@@ -201,9 +206,11 @@ public actor MiCloudProvider: HomeProvider {
     }
 
     private func report(_ error: any Error) {
+        if sessionRejected { return }
         let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         logger.error("Mi cloud error: \(message, privacy: .public)")
         if (error as? MiCloudError) == .sessionExpired {
+            sessionRejected = true
             api = nil
             loopTask?.cancel()
         }
@@ -211,11 +218,20 @@ public actor MiCloudProvider: HomeProvider {
         continuation?.yield(.statusChanged(.disconnected(message)))
     }
 
+    private func checkSessionExpiry() throws {
+        if sessionRejected || sessionExpiresAt.map({ $0 <= Date() }) == true {
+            throw MiCloudError.sessionExpired
+        }
+    }
+
     // MARK: Discovery & Polling
 
     private func discover(_ api: any MiCloudAPI) async throws {
+        try checkSessionExpiry()
         let nextDevices = try await api.deviceList()
+        try checkSessionExpiry()
         let nextRooms = try await api.homeRooms()
+        try checkSessionExpiry()
         devices = nextDevices
         rooms = nextRooms
         await loadMissingSpecs()
@@ -223,6 +239,7 @@ public actor MiCloudProvider: HomeProvider {
     }
 
     private func refreshDeviceList(_ api: any MiCloudAPI) async throws {
+        try checkSessionExpiry()
         devices = try await api.deviceList()
         await loadMissingSpecs()
 
@@ -281,9 +298,11 @@ public actor MiCloudProvider: HomeProvider {
 
     /// Reads the selected home's devices only (all homes when none is selected) (#26).
     private func poll(_ api: any MiCloudAPI, dids: Set<String>?) async throws {
+        try checkSessionExpiry()
         let keys = propKeys(of: scopedDevicesAndRooms().devices, dids: dids)
         if !keys.isEmpty {
             let fresh = try await api.getProps(keys)
+            try checkSessionExpiry()
             values.merge(fresh) { _, new in new }
         }
         if dids == nil {
@@ -356,6 +375,12 @@ public actor MiCloudProvider: HomeProvider {
     // MARK: Commands
 
     public func execute(_ command: DeviceCommand) async throws {
+        do {
+            try checkSessionExpiry()
+        } catch {
+            report(error)
+            throw error
+        }
         let entityId = command.targetEntityId
         guard let (did, _) = MiotAddress.parse(entityId) else { throw MiotCommandError.invalidAddress(entityId) }
         guard let api else { throw MiCloudError.notLoggedIn }
@@ -401,6 +426,7 @@ public actor MiCloudProvider: HomeProvider {
         window: SensorHistoryWindow,
         now: Date
     ) async -> [SensorHistorySample] {
+        guard (try? checkSessionExpiry()) != nil else { return [] }
         guard let api else { return [] }
         let record = devices.first { $0.did == deviceId } ?? devices.first { $0.miotDid == deviceId }
         let did = record?.miotDid ?? deviceId
@@ -434,6 +460,7 @@ public actor MiCloudProvider: HomeProvider {
             throw MiotCommandError.unsupported("camera")
         }
         try Task.checkCancellation()
+        try checkSessionExpiry()
         if let api,
            let record = devices.first(where: { $0.did == device.id }) ?? devices.first(where: { $0.miotDid == device.id }),
            let spec = specsByModel[record.model] {

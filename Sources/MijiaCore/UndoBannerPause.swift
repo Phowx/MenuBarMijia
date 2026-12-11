@@ -21,8 +21,8 @@ extension HomeStore {
         guard let banner = undoBanner else { return }
         undoTimerTask?.cancel()
         // `restoreCommands` holds one command per device for 全关 and at least one per device for
-        // structured actions, so it never undercounts the action's reach. Automation banners carry
-        // their own window (#59) and keep it here instead of dropping back to the device rule.
+        // structured actions, so it never undercounts the action's reach. Banners can carry
+        // their own window and keep it here instead of dropping back to the device rule.
         let seconds = banner.duration ?? Self.undoBannerSeconds(forDeviceCount: max(1, banner.restoreCommands.count))
         undoTimerTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(seconds))

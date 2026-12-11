@@ -19,7 +19,10 @@ public struct ConnectionIssue: Equatable, Sendable {
     public enum Recovery: Equatable, Sendable {
         case retrySync
         case signIn
+        case rescan
         case retryCredentials
+
+        public var requiresSignIn: Bool { self == .signIn || self == .rescan }
     }
 
     public var message: String
@@ -34,8 +37,9 @@ public struct ConnectionIssue: Equatable, Sendable {
         message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         if error is CredentialStoreError {
             recovery = .retryCredentials
-        } else if let cloudError = error as? MiCloudError,
-                  cloudError == .notLoggedIn || cloudError == .sessionExpired {
+        } else if (error as? MiCloudError) == .sessionExpired {
+            recovery = .rescan
+        } else if (error as? MiCloudError) == .notLoggedIn {
             recovery = .signIn
         } else {
             recovery = .retrySync

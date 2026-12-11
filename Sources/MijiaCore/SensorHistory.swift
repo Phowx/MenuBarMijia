@@ -267,7 +267,7 @@ public final class SensorHistory {
     private var stored: SensorHistoryStored
     private var lastCloudFetchAt: [String: Date] = [:]
     private var loadingKeys: Set<String> = []
-    /// Active source connection namespace (e.g. HA server URL, Xiaomi Cloud account, or `"demo"`).
+    /// Active source connection namespace (e.g. HA server URL or Xiaomi Cloud account).
     /// Keeps identical device/entity IDs across different servers or accounts isolated.
     public private(set) var connectionScope: String
     /// Revision counter bumped on every mutation so SwiftUI views observing `SensorHistory` re-render.

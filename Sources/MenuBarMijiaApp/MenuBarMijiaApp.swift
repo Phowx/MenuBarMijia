@@ -17,7 +17,6 @@ struct MenuBarMijiaApp: App {
         // controller now (#56), so there is no `MenuBarExtra` scene left to host.
         HotkeyAndNotificationManager.shared.start(with: sharedStore)
         SystemActivityMonitor.shared.start(with: sharedStore)
-        AutomationEngine.shared.start(with: sharedStore)
         CameraLivePanelController.shared.install(with: sharedStore)
     }
 
@@ -65,8 +64,6 @@ enum MenuBarStatusSummary {
                 parts.append(L10n.tr("已连接米家云", "Xiaomi Cloud connected"))
             case .homeAssistant:
                 parts.append(L10n.tr("已连接 Home Assistant", "Home Assistant connected"))
-            case .demo:
-                parts.append(L10n.tr("演示模式", "Demo mode"))
             }
         case .connecting:
             parts.append(L10n.tr("正在连接…", "Connecting…"))

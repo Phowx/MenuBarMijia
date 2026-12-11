@@ -262,7 +262,14 @@ public final class HotkeyAndNotificationManager: NSObject, @preconcurrency UNUse
             return true
         }
 
-        // Esc collapses the side attachment first; the dashboard retains its other shortcuts.
+        // While the scan dialog is up, let AppKit handle its keyboard controls.
+        if store.isShowingMiRescan, MenuBarPanelController.shared.isPanelWindow(NSApp.keyWindow) {
+            if code == kVK_Escape {
+                store.isShowingMiRescan = false
+                return true
+            }
+            return false
+        }
 
         // #60: an open search owns ↑↓ / Return / → / Esc / typing. With no search it returns false for
         // every key, so the shortcuts below — and the text-field guard right after this — are unchanged.

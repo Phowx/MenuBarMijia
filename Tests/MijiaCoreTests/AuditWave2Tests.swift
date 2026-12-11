@@ -290,57 +290,19 @@ struct AuditWave2Tests {
         #expect(store.devices.first(where: { $0.id == "living_light" })?.isActiveOn == false)
     }
 
-    // MARK: - #47: built-in demo backend
-
-    @Test("Demo backend serves a virtual home and applies commands without an account")
+    @Test("A retired demo selection opens setup and preserves unrelated settings")
     @MainActor
-    func demoBackendServesVirtualHome() async throws {
-        let suite = "test.auditwave2.demo.\(UUID().uuidString)"
+    func retiredDemoSelection() throws {
+        let suite = "test.retired-demo.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
-        defaults.set(HomeBackend.demo.rawValue, forKey: "home_backend")
-
-        let store = HomeStore(defaultsSuiteName: suite)
-        try await waitForDevices(store, count: 10)
-
-        #expect(store.homeBackend == .demo)
-        let usesDemoProvider = store.provider is DemoHomeProvider
-        #expect(usesDemoProvider)
-        #expect(store.connectionStatus == .connected)
-        #expect(Set(store.devices.map(\.roomName)).count == 3)
-        let kinds = store.devices.map(\.kind)
-        let hasLight = kinds.contains { if case .light = $0 { return true } else { return false } }
-        let hasClimate = kinds.contains { if case .climate = $0 { return true } else { return false } }
-        let hasPlug = kinds.contains { if case .plug = $0 { return true } else { return false } }
-        let hasSensor = kinds.contains { if case .sensor = $0 { return true } else { return false } }
-        let hasTV = kinds.contains { if case .tv = $0 { return true } else { return false } }
-        #expect(hasLight)
-        #expect(hasClimate)
-        #expect(hasPlug)
-        #expect(hasSensor)
-        #expect(hasTV)
-        #expect(store.environmentReadings.count == 3)
-
-        let lamp = try #require(store.devices.first(where: { $0.id == "demo_study_light" }))
-        store.togglePrimary(lamp)
-        await store.provider.refreshNow()
-        try await Task.sleep(for: .milliseconds(30))
-        let demoLampOn = store.devices.first(where: { $0.id == "demo_study_light" })?.isActiveOn
-        #expect(demoLampOn == true)
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("demo", forKey: "home_backend")
+        defaults.set(true, forKey: "has_completed_onboarding")
+        defaults.set("layout fixture", forKey: "test-layout")
+        let store = HomeStore(provider: MockHomeProvider(), defaultsSuiteName: suite)
+        #expect(store.homeBackend == .homeAssistant)
+        #expect(store.shouldShowOnboarding)
+        #expect(defaults.string(forKey: "home_backend") == HomeBackend.homeAssistant.rawValue)
+        #expect(defaults.string(forKey: "test-layout") == "layout fixture")
     }
-
-    @Test("Switching to the demo backend replaces the live provider")
-    @MainActor
-    func switchToDemoBackend() async throws {
-        let (store, _) = try await makeStore(devices: [Self.studyCeiling])
-        store.switchBackend(.demo)
-        #expect(store.homeBackend == .demo)
-        let usesDemoProvider = store.provider is DemoHomeProvider
-        #expect(usesDemoProvider)
-        try await waitForDevices(store, count: 10)
-        let hasDemoDevices = store.devices.contains(where: { $0.id.hasPrefix("demo_") })
-        #expect(hasDemoDevices)
-    }
-
-    // MARK: - #50: privacy-first speech default
-
 }

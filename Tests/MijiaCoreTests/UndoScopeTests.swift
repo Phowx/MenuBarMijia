@@ -69,7 +69,7 @@ struct UndoScopeTests {
     func otherFieldsSurviveButtonUndo() async throws {
         let (store, _, suite) = try await makeStore()
         defer { store.userDefaults.removePersistentDomain(forName: suite) }
-        _ = await store.runAutomation(intents: [.init(targetId: "a", operation: .power(false))], title: "关闭a")
+        _ = await store.executeIntentPlan(IntentPlan(intents: [.init(targetId: "a", operation: .power(false))], reply: "关闭a"))
         store.setLightBrightness("a", percent: 33)
         await store.undoLastAction()
         let device = try #require(store.devices.first { $0.id == "a" })
@@ -80,22 +80,20 @@ struct UndoScopeTests {
 
     @Test("Connection context changes discard both undo entry points")
     func contextChangesDiscardUndo() async throws {
-        for change in 0..<5 {
+        for change in 0..<4 {
             let (store, _, suite) = try await makeStore()
             defer { store.userDefaults.removePersistentDomain(forName: suite) }
-            _ = await store.runAutomation(intents: store.devices.filter { if case .light = $0.kind { return true }; return false }.map { .init(targetId: $0.id, operation: .power(false)) }, title: "关闭所有灯")
+            _ = await store.executeIntentPlan(IntentPlan(intents: store.devices.filter { if case .light = $0.kind { return true }; return false }.map { .init(targetId: $0.id, operation: .power(false)) }, reply: "关闭所有灯"))
             #expect(store.undoBanner != nil)
             #expect(store.lastActionAt != nil)
             switch change {
-            case 0: store.switchBackend(.demo)
+            case 0: store.switchBackend(.xiaomiCloud)
             case 1: store.selectMiHome("test-other-home")
             case 2:
                 store.applyDiscoveredHAInstance(HADiscoveredInstance(baseURL: "http://127.0.0.1:1"), reconnectProvider: false)
-            case 3:
+            default:
                 store.homeBackend = .xiaomiCloud
                 store.logoutMiAccount()
-            default:
-                store.updateLGWebOSConfig(LGWebOSConfig(host: "127.0.0.1"))
             }
             #expect(store.undoBanner == nil)
             #expect(store.lastActionAt == nil)
@@ -115,13 +113,21 @@ struct UndoScopeTests {
         #expect(UserDefaults.standard.string(forKey: MiCloudProvider.selectedHomeKey) == previous)
     }
 
+    private func switchToTestCloud(_ store: HomeStore, snapshot: SynthesizedHome = .init()) -> MockHomeProvider {
+        store.switchBackend(.xiaomiCloud)
+        store.shutdownCurrentProvider()
+        let mock = MockHomeProvider(snapshot: snapshot)
+        store.provider = mock
+        store.startListening()
+        return mock
+    }
+
     @Test("A queued bulk action cannot dispatch into a replacement backend")
     func queuedBulkActionCannotEnterNewBackend() async throws {
         let (store, _, suite) = try await makeStore()
         defer { store.userDefaults.removePersistentDomain(forName: suite) }
         store.turnAllOff()
-        store.switchBackend(.demo)
-        let next = try #require(store.provider as? DemoHomeProvider)
+        let next = switchToTestCloud(store)
         try await Task.sleep(for: .milliseconds(30))
         #expect((await next.executedCommands).isEmpty)
     }
@@ -131,7 +137,7 @@ struct UndoScopeTests {
         let (store, provider, suite) = try await makeStore()
         defer { store.userDefaults.removePersistentDomain(forName: suite) }
         await provider.pauseNext()
-        let request = Task { await store.runAutomation(intents: [.init(targetId: "a", operation: .power(false))], title: "关闭a") }
+        let request = Task { await store.executeIntentPlan(IntentPlan(intents: [.init(targetId: "a", operation: .power(false))], reply: "关闭a")) }
         await provider.waitUntilPaused()
         store.selectMiHome("test-new-home")
         var incoming = light("a")
@@ -154,8 +160,7 @@ struct UndoScopeTests {
         await provider.pauseNext()
         store.undoTurnAllOff()
         await provider.waitUntilPaused()
-        store.switchBackend(.demo)
-        let next = try #require(store.provider as? DemoHomeProvider)
+        let next = switchToTestCloud(store)
         await provider.release()
         try await Task.sleep(for: .milliseconds(30))
         #expect((await next.executedCommands).isEmpty)
@@ -167,11 +172,11 @@ struct UndoScopeTests {
         let (store, provider, suite) = try await makeStore()
         defer { store.userDefaults.removePersistentDomain(forName: suite) }
         await provider.pauseNext()
-        let request = Task { await store.runAutomation(intents: store.devices.filter { if case .light = $0.kind { return true }; return false }.map { .init(targetId: $0.id, operation: .power(false)) }, title: "关闭所有灯") }
+        let request = Task { await store.executeIntentPlan(IntentPlan(intents: store.devices.filter { if case .light = $0.kind { return true }; return false }.map { .init(targetId: $0.id, operation: .power(false)) }, reply: "关闭所有灯")) }
         await provider.waitUntilPaused()
-        store.switchBackend(.demo)
+        _ = switchToTestCloud(store, snapshot: SynthesizedHome(devices: [light("a")]))
         try await store.waitForInitialSnapshot()
-        let newPlan = await store.runAutomation(intents: store.devices.filter { if case .light = $0.kind { return true }; return false }.map { .init(targetId: $0.id, operation: .power(false)) }, title: "关闭所有灯")
+        let newPlan = await store.executeIntentPlan(IntentPlan(intents: store.devices.filter { if case .light = $0.kind { return true }; return false }.map { .init(targetId: $0.id, operation: .power(false)) }, reply: "关闭所有灯"))
         let newState = store.toastNotice
         let newUndoID = store.undoBanner?.id
         let newActionAt = store.lastActionAt
