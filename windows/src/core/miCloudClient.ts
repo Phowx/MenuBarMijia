@@ -111,6 +111,46 @@ export class MiCloudError extends Error {
   }
 }
 
+export class MiSessionRenewalRejected extends Error {}
+
+export function normalizeMiPassToken(value: unknown): string {
+  return typeof value === "string" && /^[\x21-\x7e]+$/.test(value) && !/[",;\\]/.test(value) ? value : "";
+}
+
+function responseHeader(response: HttpResponse, name: string): string | undefined {
+  return Object.entries(response.headers).find(([key]) => key.toLowerCase() === name)?.[1];
+}
+
+function responseCookies(response: HttpResponse): { name: string; value: string; attributes: string[] }[] {
+  return (responseHeader(response, "set-cookie") ?? "").split(/\r?\n|,\s*(?=[^;,=\s]+=)/).flatMap((cookie) => {
+    const [pair, ...attributes] = cookie.trim().split(";");
+    const match = /^([^=\s]+)=([^;\s,]+)$/.exec(pair?.trim() ?? "");
+    return match ? [{ name: match[1]!, value: match[2]!, attributes }] : [];
+  });
+}
+
+function serviceCookieExpiry(attributes: string[]): number | undefined {
+  let maxAge = NaN;
+  let expiresAt = NaN;
+  for (const attribute of attributes) {
+    const separator = attribute.indexOf("=");
+    if (separator === -1) continue;
+    const name = attribute.slice(0, separator).trim().toLowerCase();
+    const content = attribute.slice(separator + 1).trim();
+    if (name === "max-age" && /^-?\d+$/.test(content)) maxAge = Number(content);
+    if (name === "expires") expiresAt = Date.parse(content);
+  }
+  if (Number.isFinite(maxAge)) expiresAt = Date.now() + Math.max(0, maxAge) * 1000;
+  return Number.isFinite(expiresAt) && Math.abs(expiresAt) <= 8.64e15 ? expiresAt : undefined;
+}
+
+function isXiaomiAccountURL(value: string): boolean {
+  const url = new URL(value);
+  const host = url.hostname.toLowerCase();
+  return url.protocol === "https:" && !url.username && !url.password && !url.port &&
+    ["account.xiaomi.com", "api.io.mi.com"].some((suffix) => host === suffix || host.endsWith(`.${suffix}`));
+}
+
 function stripStartPrefix(raw: string): string {
   const trimmed = raw.trim();
   const marker = "&&&START&&&";
@@ -202,7 +242,7 @@ export class MiAccountLogin {
       userId,
       cUserId: asIdString(json["cUserId"]) ?? "",
       ssecurity,
-      passToken: typeof json["passToken"] === "string" ? json["passToken"] : "",
+      passToken: normalizeMiPassToken(json["passToken"]),
       location,
     };
   }
@@ -225,6 +265,8 @@ export class MiAccountLogin {
         if (Date.now() >= deadline) throw new MiCloudError("badResponse", "二维码已过期，请重新获取");
         if (resp.status === 200 && resp.body.trim().length > 0) {
           scanned = MiAccountLogin.parseScanResult(resp.body);
+          const accountCookie = responseCookies(resp).find((cookie) => cookie.name === "passToken");
+          scanned.passToken = normalizeMiPassToken(accountCookie?.value) || scanned.passToken;
         } else {
           await new Promise((r) => setTimeout(r, 800));
         }
@@ -244,42 +286,96 @@ export class MiAccountLogin {
       cUserId: scanned.cUserId,
       ssecurity: scanned.ssecurity,
       serviceToken: cookie.value,
-      passToken: scanned.passToken,
+      passToken: cookie.passToken || scanned.passToken,
       region: this.region,
       ...(cookie.expiresAt === undefined ? {} : { expiresAt: cookie.expiresAt }),
     };
   }
 
-  private async fetchServiceToken(initialLocation: string, signal?: AbortSignal): Promise<{ value: string; expiresAt?: number }> {
+  async renew(previous: MiSession, signal?: AbortSignal): Promise<MiSession> {
+    signal?.throwIfAborted();
+    const passToken = normalizeMiPassToken(previous.passToken);
+    if (!passToken || !/^\d+$/.test(previous.userId)) throw new MiSessionRenewalRejected();
+    const response = await this.transport({
+      url: "https://account.xiaomi.com/pass/serviceLogin?_json=true&sid=xiaomiio",
+      method: "GET",
+      headers: { Cookie: `userId=${previous.userId}; passToken=${passToken}` },
+      followRedirects: false,
+    });
+    signal?.throwIfAborted();
+    if (response.status === 401 || response.status === 403) throw new MiSessionRenewalRejected();
+    const reply = response.status === 200 ? parseJsonObject(response.body) : null;
+    if (!reply) throw new MiCloudError("badResponse", "米家续期响应无效");
+    const code = asIdString(reply["code"]);
+    const userId = asIdString(reply["userId"]);
+    if ((userId && userId !== previous.userId) || code === "70016" || code === "87001") {
+      throw new MiSessionRenewalRejected();
+    }
+    if (typeof reply["location"] !== "string" || !reply["location"]) {
+      if (reply["notificationUrl"] || reply["captchaUrl"]) throw new MiSessionRenewalRejected();
+      throw new MiCloudError("badResponse", "米家续期响应无效");
+    }
+
+    const token = await this.fetchServiceToken(reply["location"], signal, previous.userId);
+    const ssecurity = token.ssecurity ?? asIdString(reply["ssecurity"]);
+    if (!ssecurity || token.value === previous.serviceToken || (token.expiresAt !== undefined && token.expiresAt <= Date.now())) {
+      throw new MiCloudError("badResponse", "米家续期响应无效");
+    }
+    return {
+      userId: previous.userId,
+      cUserId: token.cUserId ?? asIdString(reply["cUserId"]) ?? previous.cUserId,
+      ssecurity,
+      serviceToken: token.value,
+      passToken: token.passToken || normalizeMiPassToken(reply["passToken"]) || passToken,
+      region: previous.region,
+      ...(token.expiresAt === undefined ? {} : { expiresAt: token.expiresAt }),
+    };
+  }
+
+  private async fetchServiceToken(initialLocation: string, signal?: AbortSignal, renewalUserId?: string): Promise<{
+    value: string;
+    expiresAt?: number;
+    passToken: string;
+    cUserId?: string;
+    ssecurity?: string;
+  }> {
     let url = initialLocation;
+    let passToken = "";
+    let cUserId: string | undefined;
+    let ssecurity: string | undefined;
     for (let i = 0; i < 5; i++) {
       signal?.throwIfAborted();
+      if (renewalUserId && !isXiaomiAccountURL(url)) throw new MiCloudError("badResponse", "米家续期地址无效");
       const resp = await this.transport({
         url,
         method: "GET",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         followRedirects: false,
       });
-      const cookieHeader =
-        resp.headers["set-cookie"] ?? resp.headers["Set-Cookie"] ?? "";
-      for (const cookie of cookieHeader.split(/\r?\n|,\s*(?=[^;,=\s]+=)/)) {
-        const [pair, ...attributes] = cookie.trim().split(";");
-        const value = /^serviceToken=([^;\s,]+)$/.exec(pair?.trim() ?? "")?.[1];
-        if (!value) continue;
-        let maxAge = NaN;
-        let expiresAt = NaN;
-        for (const attribute of attributes) {
-          const separator = attribute.indexOf("=");
-          if (separator === -1) continue;
-          const name = attribute.slice(0, separator).trim().toLowerCase();
-          const content = attribute.slice(separator + 1).trim();
-          if (name === "max-age" && /^-?\d+$/.test(content)) maxAge = Number(content);
-          if (name === "expires") expiresAt = Date.parse(content);
-        }
-        if (Number.isFinite(maxAge)) expiresAt = Date.now() + Math.max(0, maxAge) * 1000;
-        return Number.isFinite(expiresAt) && Math.abs(expiresAt) <= 8.64e15 ? { value, expiresAt } : { value };
+      signal?.throwIfAborted();
+      const cookies = responseCookies(resp);
+      const cookieValue = (name: string) => cookies.find((cookie) => cookie.name === name)?.value;
+      const userId = cookieValue("userId");
+      if (renewalUserId && (resp.status === 401 || resp.status === 403 || userId && userId !== renewalUserId)) {
+        throw new MiSessionRenewalRejected();
       }
-      const nextLoc = resp.headers["location"] ?? resp.headers["Location"];
+      if (renewalUserId && (resp.status < 200 || resp.status >= 400)) {
+        throw new MiCloudError("badResponse", "米家续期响应无效");
+      }
+      passToken = normalizeMiPassToken(cookieValue("passToken")) || passToken;
+      cUserId = cookieValue("cUserId") ?? cUserId;
+      const extensionPragma = responseHeader(resp, "extension-pragma");
+      if (extensionPragma) ssecurity = asIdString(parseJsonObject(extensionPragma)?.["ssecurity"]) ?? ssecurity;
+      const token = cookies.find((cookie) => cookie.name === "serviceToken");
+      if (token) {
+        const expiresAt = serviceCookieExpiry(token.attributes);
+        return { value: token.value, passToken,
+          ...(expiresAt === undefined ? {} : { expiresAt }),
+          ...(cUserId === undefined ? {} : { cUserId }),
+          ...(ssecurity === undefined ? {} : { ssecurity }),
+        };
+      }
+      const nextLoc = responseHeader(resp, "location");
       if (resp.status >= 300 && resp.status < 400 && nextLoc) {
         url = new URL(nextLoc, url).toString();
         continue;

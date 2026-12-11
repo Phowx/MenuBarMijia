@@ -13,7 +13,7 @@
  * the store refuses, the app never falls back to writing plaintext.
  */
 
-import { normalizeMiCloudRegion, type MiSession } from "./miCloudClient.js";
+import { normalizeMiCloudRegion, normalizeMiPassToken, type MiSession } from "./miCloudClient.js";
 
 export type SecureCredentialName = "mi_session" | "ha_token" | "assistant_api_key";
 
@@ -62,8 +62,12 @@ export function sanitizeSettingsForStorage<T extends object>(settings: T): Recor
   return copy;
 }
 
-/** Reads a Mi session from a settings object or from the credential manager's JSON string. */
+/** Legacy settings can supply service credentials only. */
 export function parseMiSession(raw: unknown): MiSession | null {
+  return decodeMiSession(raw, false);
+}
+
+function decodeMiSession(raw: unknown, inCredentialManager: boolean): MiSession | null {
   let value = raw;
   if (typeof raw === "string") {
     if (raw.trim() === "") return null;
@@ -84,20 +88,20 @@ export function parseMiSession(raw: unknown): MiSession | null {
   const serviceToken = stringField("serviceToken");
   if (!userId || !ssecurity || !serviceToken) return null;
   const expiresAt = record.expiresAt;
-  // `passToken` is parsed from old sessions for compatibility but never stored (#27).
   return {
     userId,
     cUserId: stringField("cUserId") ?? "",
     ssecurity,
     serviceToken,
-    passToken: "",
+    passToken: inCredentialManager ? normalizeMiPassToken(record.renewalToken) : "",
     region: normalizeMiCloudRegion(stringField("region")),
     ...(typeof expiresAt === "number" && Number.isFinite(expiresAt) && Math.abs(expiresAt) <= 8.64e15 ? { expiresAt } : {}),
   };
 }
 
-/** The credential-manager value for `mi_session`: JSON with `passToken` removed (#27). */
+/** The `mi_session` record is only written through CredentialVault. */
 export function serializeMiSession(session: MiSession): string {
+  const renewalToken = normalizeMiPassToken(session.passToken);
   return JSON.stringify({
     userId: session.userId,
     cUserId: session.cUserId,
@@ -105,10 +109,11 @@ export function serializeMiSession(session: MiSession): string {
     serviceToken: session.serviceToken,
     region: session.region,
     expiresAt: session.expiresAt,
+    ...(renewalToken ? { renewalToken } : {}),
   });
 }
 
-/** Drops the account-level `passToken` as soon as the QR login result reaches the UI. */
+/** Drops an account credential that Xiaomi has rejected. */
 export function sessionWithoutPassToken(session: MiSession): MiSession {
   return {
     userId: session.userId,
@@ -122,9 +127,8 @@ export function sessionWithoutPassToken(session: MiSession): MiSession {
 }
 
 export function credentialsFromSettings(settings: CredentialFields): CredentialSnapshot {
-  const session = settings.miSession ? parseMiSession(settings.miSession) : null;
   return {
-    miSession: session ? sessionWithoutPassToken(session) : null,
+    miSession: settings.miSession ?? null,
     haToken: settings.haToken?.trim() ?? "",
     assistantApiKey: settings.openRouterApiKey?.trim() ?? "",
   };
@@ -184,7 +188,7 @@ export class CredentialVault {
         secureStoreGet("ha_token", this.invoke),
         secureStoreGet("assistant_api_key", this.invoke),
       ]);
-      const miSession = parseMiSession(sessionRaw);
+      const miSession = decodeMiSession(sessionRaw, true);
       if (sessionRaw && !miSession) throw new Error("Saved Xiaomi session could not be parsed");
       const snapshot: CredentialSnapshot = {
         miSession,
