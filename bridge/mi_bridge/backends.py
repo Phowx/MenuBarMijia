@@ -104,6 +104,9 @@ class Cloud:
         self.session_path = session_path
         self.app_session_dir = app_session_dir
         self.lock = asyncio.Lock()
+        self.reads_allowed = asyncio.Event()
+        self.reads_allowed.set()
+        self.priority_requests = 0
 
     def _credentials(self):
         try:
@@ -176,11 +179,33 @@ class Cloud:
             raise DeviceError(f"米家云 API 错误码 {code}")
         return payload.get("result")
 
-    async def request(self, endpoint, data):
-        # One request at a time for a Xiaomi account. A live bridge reads refreshed
-        # credentials on the next request after the user signs in again.
-        async with self.lock:
-            return await asyncio.to_thread(self._post, endpoint, data)
+    async def request(self, endpoint, data, *, priority=False):
+        # Keep one request in flight per account; controls and their readbacks precede queued polls.
+        if priority or endpoint == "miotspec/prop/set":
+            self.priority_requests += 1
+            self.reads_allowed.clear()
+            try:
+                async with self.lock:
+                    return await self._run_request(endpoint, data)
+            finally:
+                self.priority_requests -= 1
+                if not self.priority_requests:
+                    self.reads_allowed.set()
+
+        while True:
+            await self.reads_allowed.wait()
+            async with self.lock:
+                if self.reads_allowed.is_set():
+                    return await self._run_request(endpoint, data)
+
+    async def _run_request(self, endpoint, data):
+        request = asyncio.create_task(asyncio.to_thread(self._post, endpoint, data))
+        try:
+            return await asyncio.shield(request)
+        except asyncio.CancelledError:
+            # Cancelling the coroutine cannot stop the HTTP worker. Keep the lock until it exits.
+            await asyncio.gather(request, return_exceptions=True)
+            raise
 
     async def devices(self):
         devices = {}
@@ -237,9 +262,15 @@ class CloudDevice:
         self.did = did
 
     async def read(self, properties):
+        return await self._read(properties, priority=False)
+
+    async def read_after_write(self, properties):
+        return await self._read(properties, priority=True)
+
+    async def _read(self, properties, *, priority):
         result = await self.cloud.request("miotspec/prop/get", {
             "params": [prop.request(self.did) for prop in properties],
-        })
+        }, priority=priority)
         return results_by_property(result, properties)
 
     async def write(self, changes):

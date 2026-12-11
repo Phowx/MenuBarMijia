@@ -62,6 +62,7 @@ def catalog(path):
     mappings = [{
         "aid": item["aid"], "name": item["name"], "kind": item["kind"],
         "backend": item["backend"], "did": str(item.get("did", "")),
+        "command_value": item.get("command_value"),
         "source": tomlkit.dumps({"devices": [item]}).strip(),
     } for item in config.get("devices", [])]
     return {"revision": revision(content), "mappings": mappings}
@@ -120,8 +121,24 @@ async def probe_mapping(config, request):
 
 
 def route(item):
-    return (item["backend"], item.get("did") or item.get("host"),
-            item["properties"], item.get("command_value"))
+    return (item["backend"], item.get("did"), item.get("host"), item.get("token_env"), item["properties"])
+
+
+def route_commands(item):
+    if item["kind"] == "paired_switch":
+        return set(item["command_values"].values())
+    return {item.get("command_value")}
+
+
+def save_config(config_path, before, parsed):
+    updated = tomlkit.dumps(parsed).encode()
+    with tempfile.NamedTemporaryFile(dir=config_path.parent) as candidate:
+        candidate.write(updated)
+        candidate.flush()
+        load_config(candidate.name)
+    write_private(config_path.with_suffix(".previous.toml"), before)
+    write_private(config_path, updated)
+    return {"changed": True}
 
 
 def save_mapping(config_path, request):
@@ -135,7 +152,8 @@ def save_mapping(config_path, request):
         mappings = parsed.get("devices", [])
         aid = request.get("aid")
         if aid is None:
-            aid = max((item["aid"] for item in mappings), default=1) + 1
+            reserved = parsed.get("bridge", {}).get("retired_aids", [])
+            aid = max([1, *reserved, *(item["aid"] for item in mappings)]) + 1
             entry["aid"] = 8 if aid == 7 else aid
         else:
             for index, item in enumerate(mappings):
@@ -147,17 +165,47 @@ def save_mapping(config_path, request):
                     break
             else:
                 raise ValueError("配件已不存在，请刷新列表")
-        if any(item["aid"] != aid and route(item) == route(entry) for item in mappings):
+        if any(item["aid"] != aid and route(item) == route(entry)
+               and route_commands(item) & route_commands(entry) for item in mappings):
             raise ValueError("该设备的这组 MIoT 属性已经有相同的配件映射")
         if request.get("aid") is None:
             mappings.append(entry)
         else:
             mappings[index] = entry
-        updated = tomlkit.dumps(parsed).encode()
-        with tempfile.NamedTemporaryFile(dir=config_path.parent) as candidate:
-            candidate.write(updated)
-            candidate.flush()
-            load_config(candidate.name)
-        write_private(config_path.with_suffix(".previous.toml"), before)
-        write_private(config_path, updated)
-        return {"changed": True}
+        return save_config(config_path, before, parsed)
+
+
+def merge_switch_mappings(config_path, request):
+    pairs = request.get("pairs")
+    if not isinstance(pairs, list) or not pairs:
+        raise ValueError("请指定要合并的点按开关")
+    with config_path.with_suffix(".lock").open("a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        before = config_path.read_bytes()
+        if revision(before) != request["revision"]:
+            raise ValueError("配置已被其他操作修改，请刷新配件列表后重试")
+        parsed = tomlkit.parse(before.decode())
+        mappings = parsed.get("devices", [])
+        by_aid = {item["aid"]: item for item in mappings}
+        used = set()
+        retired = set()
+        for pair in pairs:
+            on_id, off_id, name = pair["on_aid"], pair["off_aid"], pair["name"]
+            if (type(on_id) is not int or type(off_id) is not int or on_id == off_id
+                    or used.intersection({on_id, off_id}) or not isinstance(name, str) or not name.strip()):
+                raise ValueError("请为每个组合开关填写名称并选择两个不同的点按配件")
+            on, off = by_aid.get(on_id), by_aid.get(off_id)
+            if (on is None or off is None or on["kind"] != "momentary_switch" or off["kind"] != "momentary_switch"
+                    or route(on) != route(off) or on["command_value"] == off["command_value"]):
+                raise ValueError("只能合并使用同一设备和属性、且指令值不同的点按开关")
+            commands = tomlkit.inline_table()
+            commands.update({"on": on.pop("command_value"), "off": off["command_value"]})
+            on.update({"name": name.strip(), "kind": "paired_switch", "command_values": commands})
+            used.update((on_id, off_id))
+            retired.add(off_id)
+        for index in range(len(mappings) - 1, -1, -1):
+            if mappings[index]["aid"] in retired:
+                del mappings[index]
+        bridge = parsed.setdefault("bridge", tomlkit.table())
+        bridge["retired_aids"] = sorted(set(bridge.get("retired_aids", [])) | retired)
+        return save_config(config_path, before, parsed)

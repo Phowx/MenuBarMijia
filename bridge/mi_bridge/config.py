@@ -1,5 +1,6 @@
 """Load an explicit, model-specific accessory configuration."""
 
+import hashlib
 import os
 import re
 import tomllib
@@ -15,6 +16,7 @@ SCHEMAS = {
     "outlet": (COMMON | {"electric_power"}, set()),
     "temperature_humidity": ({"temperature", "humidity"}, {"battery_level"}),
     "momentary_switch": ({"command", "status"}, set()),
+    "paired_switch": ({"command", "status"}, set()),
     "climate": (COMMON | {"mode", "current_temperature", "target_temperature"}, {"activity"}),
 }
 
@@ -34,6 +36,8 @@ class DeviceSpec:
     activity_values: dict = field(default_factory=dict)
     control_mode: bool = True
     command_value: int | None = None
+    command_values: dict = field(default_factory=dict)
+    command_state_key: str = ""
 
     @property
     def readable_properties(self):
@@ -131,6 +135,16 @@ def build_device(raw, cloud):
         raise ValueError("点按开关需要整数 command_value")
     if kind != "momentary_switch" and "command_value" in raw:
         raise ValueError("command_value 只用于点按开关")
+    command_values = value_mapping(raw, "command_values", {"on", "off"})
+    if kind == "paired_switch" and command_values.keys() != {"on", "off"}:
+        raise ValueError("组合开关需要不同的 on 和 off 指令值")
+    if kind != "paired_switch" and "command_values" in raw:
+        raise ValueError("command_values 只用于组合开关")
+    command_state_key = ""
+    if command_values:
+        endpoint = (transport, raw.get("did"), raw.get("host"), getattr(cloud, "region", None))
+        identity = (endpoint, props["command"], command_values["on"], command_values["off"])
+        command_state_key = hashlib.sha256(repr(identity).encode()).hexdigest()
     if kind == "climate":
         if not mode_values:
             raise ValueError("空调至少需要一个 mode_values 枚举")
@@ -141,7 +155,7 @@ def build_device(raw, cloud):
         prop_range(raw, "brightness_range", (0, 100), 0, 65535),
         prop_range(raw, "kelvin_range", (2700, 6500), 1000, 20000),
         prop_range(raw, "temperature_range", (16, 30, 1), 0, 60),
-        mode_values, activity_values, control_mode, command_value,
+        mode_values, activity_values, control_mode, command_value, command_values, command_state_key,
     )
 
 
@@ -162,7 +176,10 @@ def load_config(path):
         session_file = settings.get("session_file", "cloud-session.json")
         cloud = Cloud(settings["region"], config_relative(path, session_file), app_session_dir=path.parent)
     devices = []
-    aids = set()
+    retired_aids = bridge.get("retired_aids", [])
+    if not isinstance(retired_aids, list) or not all(type(aid) is int and aid >= 2 for aid in retired_aids):
+        raise ValueError("bridge.retired_aids 必须是大于 1 的整数列表")
+    aids = set(retired_aids)
     for entry in raw.get("devices", []):
         try:
             device = build_device(entry, cloud)

@@ -22,6 +22,105 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class BridgeTest(unittest.IsolatedAsyncioTestCase):
+    async def test_cloud_power_ignores_stale_reads_and_reports_final_state_to_home(self):
+        config = load_config(ROOT / "config.mock.toml")
+        config.address = "127.0.0.1"
+        cloud = Cloud("cn", Path("unused"))
+        config.devices = [build_device({
+            "aid": 18, "name": "Hallway", "kind": "switch", "backend": "cloud",
+            "did": "fixture", "properties": {"on": [2, 1]},
+        }, cloud)]
+        with tempfile.TemporaryDirectory() as directory:
+            config.state_dir = Path(directory)
+            driver = make_driver(config, advertise=False)
+            switch = driver.accessory.accessories[18]
+            on = switch.characteristics["On"]
+            iid = switch.iid_manager.get_iid(on)
+            readings = iter([False])
+            priority_reads = []
+
+            async def request(endpoint, _data, *, priority=False):
+                if endpoint.endswith("/set"):
+                    return [{"siid": 2, "piid": 1, "code": 1}]
+                value = next(readings)
+                if priority:
+                    priority_reads.append(value)
+                    self.assertIs(on.value, requested)
+                return [{"siid": 2, "piid": 1, "code": 0, "value": value}]
+
+            async def set_power(value):
+                driver.set_characteristics({"characteristics": [{"aid": 18, "iid": iid, "value": value}]},
+                                           ("127.0.0.1", 43210))
+                await asyncio.gather(*switch.pending)
+
+            with (patch.object(cloud, "request", side_effect=request),
+                  patch.object(switch, "publish") as publish,
+                  patch("mi_bridge.accessories.POWER_READBACK_DELAYS", (0, 0, 0))):
+                await switch.refresh()
+                requested = True
+                readings = iter([False, False, True])
+                await set_power(requested)
+                self.assertEqual(priority_reads, [False, False, True])
+                self.assertIs(on.value, True)
+                self.assertIs(switch.confirmed["On"], True)
+                publish.assert_called_with(True, on, immediate=True)
+
+                requested = False
+                readings = iter([True, True, True])
+                await set_power(requested)
+                self.assertIs(on.value, True)
+                publish.assert_called_with(True, on, immediate=True)
+
+    async def test_paired_switch_keeps_homekit_identity_and_last_accepted_command(self):
+        config = load_config(ROOT / "config.mock.toml")
+        config.address = "127.0.0.1"
+        raw = {
+            "aid": 25, "name": "Curtain", "backend": "mock",
+            "properties": {"command": [3, 12], "status": [2, 2]},
+            "initial": {"status": 9},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            config.state_dir = Path(directory)
+            config.devices = [build_device({**raw, "kind": "momentary_switch", "command_value": 11}, None)]
+            original = make_driver(config, advertise=False).accessory.accessories[25]
+            original_iid = original.iid_manager.get_iid(original.characteristics["On"])
+            config.devices = [build_device({**raw, "kind": "paired_switch", "command_values": {"on": 11, "off": 12}}, None)]
+            driver = make_driver(config, advertise=False)
+            switch = driver.accessory.accessories[25]
+            characteristic = switch.characteristics["On"]
+            self.assertEqual(switch.iid_manager.get_iid(characteristic), original_iid)
+            self.assertEqual(switch.category, original.category)
+            self.assertIsNotNone(switch.get_service("Switch"))
+            await switch.refresh()
+
+            async def toggle(value):
+                driver.set_characteristics(
+                    {"characteristics": [{"aid": switch.aid, "iid": original_iid, "value": value}]}, ("127.0.0.1", 43210),
+                )
+                await asyncio.gather(*switch.pending)
+
+            command = switch.spec.properties["command"]
+            with (patch.object(switch.backend, "write", wraps=switch.backend.write) as write,
+                  patch.object(switch.backend, "read", wraps=switch.backend.read) as read,
+                  patch.object(switch, "publish") as publish):
+                await toggle(True)
+                write.assert_awaited_once_with({command: 11})
+                read.assert_not_awaited()
+                publish.assert_called_with(True, characteristic, immediate=True)
+                self.assertIs(characteristic.value, True)
+            restored = make_driver(config, advertise=False).accessory.accessories[25]
+            await restored.refresh()
+            self.assertIs(restored.characteristics["On"].value, True)
+            with (patch.object(switch.backend, "write", side_effect=DeviceError("rejected")),
+                  patch.object(switch, "publish") as publish):
+                await toggle(False)
+                publish.assert_called_with(True, characteristic, immediate=True)
+                self.assertIs(characteristic.value, True)
+            with patch.object(switch.backend, "write", wraps=switch.backend.write) as write:
+                await toggle(False)
+                write.assert_awaited_once_with({command: 12})
+                self.assertIs(characteristic.value, False)
+
     async def test_momentary_switch_sends_one_command_and_resets(self):
         config = load_config(ROOT / "config.mock.toml")
         config.address = "127.0.0.1"
@@ -237,6 +336,35 @@ class FakeMiio(asyncio.DatagramProtocol):
 
 
 class TransportTest(unittest.IsolatedAsyncioTestCase):
+    async def test_cloud_control_bypasses_queued_polls_without_overlapping_requests(self):
+        cloud = Cloud("cn", Path("unused"))
+        order = []
+        reading = asyncio.Event()
+        release = asyncio.Event()
+
+        async def request(_post, _endpoint, data):
+            self.assertTrue(cloud.lock.locked())
+            name = data["name"]
+            order.append(name)
+            if name == "active poll":
+                reading.set()
+                await release.wait()
+            return name
+
+        with patch("mi_bridge.backends.asyncio.to_thread", side_effect=request):
+            active = asyncio.create_task(cloud.request("miotspec/prop/get", {"name": "active poll"}))
+            await reading.wait()
+            queued = asyncio.create_task(cloud.request("miotspec/prop/get", {"name": "queued poll"}))
+            await asyncio.sleep(0)
+            write = asyncio.create_task(cloud.request("miotspec/prop/set", {"name": "control"}))
+            await asyncio.sleep(0)
+            confirmation = asyncio.create_task(cloud.request("miotspec/prop/get", {"name": "confirmation"}, priority=True))
+            await asyncio.sleep(0)
+            self.assertEqual(order, ["active poll"])
+            release.set()
+            await asyncio.wait_for(asyncio.gather(active, queued, write, confirmation), 1)
+        self.assertEqual(order, ["active poll", "control", "confirmation", "queued poll"])
+
     async def test_lan_round_trip(self):
         loop = asyncio.get_running_loop()
         transport, _ = await loop.create_datagram_endpoint(FakeMiio, local_addr=("127.0.0.1", 0))

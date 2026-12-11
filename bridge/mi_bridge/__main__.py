@@ -42,7 +42,7 @@ def make_driver(config, advertise=True):
     )
     bridge = Bridge(driver, config.name)
     for spec in config.devices:
-        bridge.add_accessory(MiotAccessory(driver, spec))
+        bridge.add_accessory(MiotAccessory(driver, spec, config.state_dir))
     driver.add_accessory(bridge)
     return driver
 
@@ -114,6 +114,8 @@ async def manage(path, config, action):
         return management.draft_mapping(request)
     if action == "probe":
         return await management.probe_mapping(config, request)
+    if action == "merge-switches":
+        return management.merge_switch_mappings(path, request)
     return management.save_mapping(path, request)
 
 
@@ -127,7 +129,7 @@ def main():
     probe = sub.add_parser("probe", help="只读测试某个配件的 MIoT 属性")
     probe.add_argument("aid", type=int)
     admin = sub.add_parser("manage", help="为本机应用提供 JSON 管理接口")
-    admin.add_argument("action", choices=("catalog", "discover", "pairing", "draft", "probe", "save"))
+    admin.add_argument("action", choices=("catalog", "discover", "pairing", "draft", "probe", "save", "merge-switches"))
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
