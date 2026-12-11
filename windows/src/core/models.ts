@@ -98,6 +98,10 @@ export type DeviceKind =
   | VacuumSpec
   | CameraSpec
   | SensorSpec;
+
+export function isSwitchLight(kind: DeviceKind): boolean {
+  return kind.kind === "light" && kind.entityId.startsWith("switch.");
+}
 export interface SmartDevice {
   readonly id: string;
   readonly name: string;

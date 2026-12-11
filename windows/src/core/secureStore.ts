@@ -83,6 +83,7 @@ export function parseMiSession(raw: unknown): MiSession | null {
   const ssecurity = stringField("ssecurity");
   const serviceToken = stringField("serviceToken");
   if (!userId || !ssecurity || !serviceToken) return null;
+  const expiresAt = record.expiresAt;
   // `passToken` is parsed from old sessions for compatibility but never stored (#27).
   return {
     userId,
@@ -91,6 +92,7 @@ export function parseMiSession(raw: unknown): MiSession | null {
     serviceToken,
     passToken: "",
     region: normalizeMiCloudRegion(stringField("region")),
+    ...(typeof expiresAt === "number" && Number.isFinite(expiresAt) && Math.abs(expiresAt) <= 8.64e15 ? { expiresAt } : {}),
   };
 }
 
@@ -102,6 +104,7 @@ export function serializeMiSession(session: MiSession): string {
     ssecurity: session.ssecurity,
     serviceToken: session.serviceToken,
     region: session.region,
+    expiresAt: session.expiresAt,
   });
 }
 
@@ -114,6 +117,7 @@ export function sessionWithoutPassToken(session: MiSession): MiSession {
     serviceToken: session.serviceToken,
     passToken: "",
     region: session.region,
+    ...(session.expiresAt === undefined ? {} : { expiresAt: session.expiresAt }),
   };
 }
 

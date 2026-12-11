@@ -1,4 +1,4 @@
-import { HomeAssistantClient, homeAssistantIdentity, homeAssistantCommand, parseCachedHAHome } from "../core/homeAssistant.js";
+import { HomeAssistantClient, homeAssistantIdentity, homeAssistantOrigin, homeAssistantCommand, parseCachedHAHome } from "../core/homeAssistant.js";
 import { pinyin } from "pinyin-pro";
 import type { SynthesizedHome } from "../core/models.js";
 import { IntentReply, IntentValidator } from "../core/assistant.js";
@@ -19,6 +19,7 @@ import {
   type QRLoginTicket,
   maskedMiUserId,
   miCloudRegionLabel,
+  miSessionExpiry,
   normalizeMiCloudRegion,
 } from "../core/miCloudClient.js";
 import {
@@ -42,6 +43,7 @@ import {
   deviceStatusSummary,
   environmentReadingPriority,
   isDeviceActiveOn,
+  isSwitchLight,
   joinsAllOff,
   joinsAllOffByDefault,
   localizeNightShot,
@@ -108,7 +110,13 @@ declare global {
   }
 }
 
-type ConnectionMode = "demo" | "xiaomiCloud" | "homeAssistant";
+type ConnectionMode = "xiaomiCloud" | "homeAssistant";
+type HASwitchType = "light" | "fan" | "toggle" | "outlet";
+const HA_SWITCH_TYPES = { light: "灯", fan: "风扇", toggle: "开关", outlet: "插座" } as const;
+
+function isHASwitchType(value: unknown): value is HASwitchType {
+  return typeof value === "string" && Object.hasOwn(HA_SWITCH_TYPES, value);
+}
 
 interface PersistedSettings {
   connectionMode: ConnectionMode;
@@ -117,6 +125,7 @@ interface PersistedSettings {
   miCloudRegion: string;
   haBaseURL: string;
   haToken: string;
+  haSwitchTypes: Record<string, HASwitchType>;
   // Retain the existing credential vault entry on upgrade.
   openRouterApiKey: string;
   /** Per-device choice for 全关; missing means the default (plugs and vacuums stay out) (#23). */
@@ -208,163 +217,6 @@ const SF_ICONS = {
   videoFill: `<svg viewBox="0 0 20 20" fill="currentColor"><path d="M3 5a2 2 0 012-2h7a2 2 0 012 2v1.8l3.1-1.85A.75.75 0 0118.25 5.6v8.8a.75.75 0 01-1.15.65L14 13.2V15a2 2 0 01-2 2H5a2 2 0 01-2-2V5z"/></svg>`,
 };
 
-/** Demo home, materialised per language so the preview text follows the UI (#52). */
-function demoDevices(): SmartDevice[] {
-  return [
-  {
-    id: "light.living_ceiling",
-    name: t(t("客厅吸顶灯")),
-    roomId: "room_living",
-    roomName: t(t("客厅")),
-    model: "yeelink.light.ceiling22",
-    isOnline: true,
-    kind: {
-      kind: "light",
-      entityId: "miot:light.living_ceiling:2",
-      isOn: true,
-      brightnessPercent: 78,
-      colorTempKelvin: 4100,
-      minKelvin: 2700,
-      maxKelvin: 6500,
-      currentEffect: "Day",
-      availableEffects: ["Day", "Night"],
-    },
-  },
-  {
-    id: "climate.living_ac",
-    name: t(t("客厅立式空调")),
-    roomId: "room_living",
-    roomName: t(t("客厅")),
-    model: "xiaomi.aircondition.mc5",
-    isOnline: true,
-    kind: {
-      kind: "climate",
-      entityId: "miot:climate.living_ac:2",
-      isOn: true,
-      hvacMode: "cool",
-      availableModes: ["cool", "heat", "dry", "fan_only", "auto", "off"],
-      targetTemperature: 25,
-      currentTemperature: 26,
-      minTemp: 16,
-      maxTemp: 30,
-      step: 0.5,
-      fanMode: "auto",
-      availableFanModes: ["auto", "low", "medium", "high"],
-    },
-  },
-  {
-    id: "light.study_desk",
-    name: t(t("书房台灯")),
-    roomId: "room_study",
-    roomName: t(t("书房")),
-    model: "yeelink.light.lamp15",
-    isOnline: true,
-    kind: {
-      kind: "light",
-      entityId: "miot:light.study_desk:2",
-      isOn: true,
-      brightnessPercent: 64,
-      colorTempKelvin: 4600,
-      minKelvin: 2700,
-      maxKelvin: 6500,
-      currentEffect: null,
-      availableEffects: ["Day", "Night"],
-    },
-  },
-  {
-    id: "fan.bedroom_standing",
-    name: t(t("主卧直流风扇")),
-    roomId: "room_bedroom",
-    roomName: t(t("主卧")),
-    model: "zhimi.fan.za5",
-    isOnline: true,
-    kind: {
-      kind: "fan",
-      entityId: "miot:fan.bedroom_standing:2",
-      isOn: false,
-      percentage: 50,
-      presetMode: "Level 2",
-      availablePresetModes: ["Level 1", "Level 2", "Level 3", "Level 4"],
-      isOscillating: false,
-    },
-  },
-  {
-    id: "plug.entry_socket",
-    name: t(t("玄关智能插座")),
-    roomId: "room_entry",
-    roomName: t(t("玄关")),
-    model: "cuco.plug.cp1",
-    isOnline: true,
-    kind: {
-      kind: "plug",
-      switchEntityId: "miot:plug.entry_socket:2",
-      isOn: true,
-      powerWatts: 18.4,
-      childLockEntityId: null,
-      isChildLocked: false,
-    },
-  },
-  {
-    id: "vacuum.roborock",
-    name: t(t("全屋扫拖机器人")),
-    roomId: "room_living",
-    roomName: t(t("客厅")),
-    model: "roborock.vacuum.a15",
-    isOnline: true,
-    kind: {
-      kind: "vacuum",
-      entityId: "miot:vacuum.roborock:2",
-      status: "docked",
-      battery: 100,
-      modeEntityId: null,
-      currentMode: null,
-      availableModes: [],
-    },
-  },
-  {
-    id: "sensor.living_env",
-    name: t(t("客厅温湿度计")),
-    roomId: "room_living",
-    roomName: t(t("客厅")),
-    model: "miaomiaoce.sensor_ht.t2",
-    isOnline: true,
-    kind: {
-      kind: "sensor",
-      temperature: 25.5,
-      humidity: 52,
-      battery: 94,
-    },
-  },
-  {
-    id: "camera.living_cam",
-    name: t(t("客厅摄像机")),
-    roomId: "room_living",
-    roomName: t(t("客厅")),
-    model: "chuangmi.camera.81ac1",
-    isOnline: true,
-    kind: {
-      kind: "camera",
-      entityId: "miot:camera.living_cam:2",
-      isOn: true,
-      nightShot: "Auto",
-      availableNightShots: ["Off", "On", "Auto"],
-      motionDetectionEntityId: "miot:camera.living_cam:5",
-      isMotionDetectionOn: true,
-      streamEntityId: "miot:camera.living_cam:20",
-    },
-  },
-  ];
-}
-
-function demoScenes(): HomeScene[] {
-  return [
-    { id: "scene.home", name: t(t("回家模式")), entityId: "scene.home" },
-    { id: "scene.focus", name: t(t("专注模式")), entityId: "scene.focus" },
-    { id: "scene.sleep", name: t(t("睡眠模式")), entityId: "scene.sleep" },
-    { id: "scene.leave", name: t(t("离家模式")), entityId: "scene.leave" },
-  ];
-}
-
 function quickActions(): ReadonlyArray<{
   readonly id: string;
   readonly title: string;
@@ -418,6 +270,7 @@ function invokeTauriVoid(cmd: string, args?: Record<string, unknown>): void {
 
 interface LoadedSettings {
   readonly settings: PersistedSettings;
+  readonly migrateDemo: boolean;
   /** An old localStorage copy still contains secrets that must move to the credential manager (#28). */
   readonly hasLegacyCredentials: boolean;
 }
@@ -452,15 +305,15 @@ function loadSettings(): LoadedSettings {
   try {
     const raw = localStorage.getItem(STORAGE_KEY) ?? localStorage.getItem(LEGACY_STORAGE_KEY);
     if (raw) {
-      const parsed = JSON.parse(raw) as Partial<PersistedSettings> & Record<string, unknown>;
+      const parsed = JSON.parse(raw) as Partial<Omit<PersistedSettings, "connectionMode">> & Record<string, unknown>;
       const rawHaToken = typeof parsed.haToken === "string" ? parsed.haToken : "";
       const rawApiKey = typeof parsed.openRouterApiKey === "string" ? parsed.openRouterApiKey : "";
       const hasLegacyCredentials =
         (parsed.miSession !== undefined && parsed.miSession !== null) || rawHaToken !== "" || rawApiKey !== "";
       const miSession = parseMiSession(parsed.miSession);
-      const mode: ConnectionMode = parsed.connectionMode === "demo" || parsed.connectionMode === "xiaomiCloud" || parsed.connectionMode === "homeAssistant"
-        ? parsed.connectionMode
-        : miSession ? "xiaomiCloud" : "demo";
+      const migrateDemo = parsed.connectionMode === "demo";
+      const mode: ConnectionMode = parsed.connectionMode === "xiaomiCloud" || parsed.connectionMode === "homeAssistant"
+        ? parsed.connectionMode : miSession ? "xiaomiCloud" : "homeAssistant";
       return {
         settings: {
           connectionMode: mode,
@@ -468,6 +321,9 @@ function loadSettings(): LoadedSettings {
           miCloudRegion: normalizeMiCloudRegion(parsed.miCloudRegion ?? miSession?.region),
           haBaseURL: parsed.haBaseURL ?? "",
           haToken: rawHaToken,
+          haSwitchTypes: parsed.haSwitchTypes && typeof parsed.haSwitchTypes === "object"
+            ? Object.fromEntries(Object.entries(parsed.haSwitchTypes).filter((entry): entry is [string, HASwitchType] => isHASwitchType(entry[1])))
+            : {},
           openRouterApiKey: rawApiKey,
           allOffOverrides:
             parsed.allOffOverrides && typeof parsed.allOffOverrides === "object"
@@ -475,7 +331,7 @@ function loadSettings(): LoadedSettings {
                   Object.entries(parsed.allOffOverrides).filter((entry): entry is [string, boolean] => typeof entry[1] === "boolean"),
                 )
               : {},
-          hasCompletedOnboarding: parsed.hasCompletedOnboarding ?? Boolean(miSession),
+          hasCompletedOnboarding: !migrateDemo && (parsed.hasCompletedOnboarding ?? Boolean(miSession)),
           isCompactGridMode: parsed.isCompactGridMode ?? true,
           cachedXiaomiDevices: Array.isArray(parsed.cachedXiaomiDevices)
             ? upgradeCachedDevices(parsed.cachedXiaomiDevices)
@@ -515,6 +371,7 @@ function loadSettings(): LoadedSettings {
           layout: { ...emptyLayoutPrefs(), ...(parsed.layout ?? {}) },
           selectedHomeId: parsed.selectedHomeId ?? null,
         },
+        migrateDemo,
         hasLegacyCredentials,
       };
     }
@@ -523,11 +380,12 @@ function loadSettings(): LoadedSettings {
   }
   return {
     settings: {
-      connectionMode: "demo",
+      connectionMode: "homeAssistant",
       miSession: null,
       miCloudRegion: "cn",
       haBaseURL: "",
       haToken: "",
+      haSwitchTypes: {},
       openRouterApiKey: "",
       allOffOverrides: {},
       hasCompletedOnboarding: false,
@@ -549,6 +407,7 @@ function loadSettings(): LoadedSettings {
       globalHotkey: DEFAULT_GLOBAL_SHORTCUT,
       cameraStreamURLs: {},
     },
+    migrateDemo: false,
     hasLegacyCredentials: false,
   };
 }
@@ -635,8 +494,6 @@ export class MenuMijiaWindowsApp {
   private settings: PersistedSettings = this.loadedSettings.settings;
   private readonly credentialVault = new CredentialVault();
   private lastSubmittedEndpoints: string | null = null;
-  // Assigned in the constructor, after the interface language is resolved: the demo home is
-  // generated per language (#52), so a field initializer would freeze the module default.
   private devices: SmartDevice[];
   private scenes: HomeScene[];
   private environmentReadings: EnvironmentReading[] = [];
@@ -648,6 +505,7 @@ export class MenuMijiaWindowsApp {
   private onboardingStep = 0;
   private replyBanner: ReplyBannerState | null = null;
   private cloudError: { text: string; requiresLogin: boolean } | null = null;
+  private lastRenderedExpiry: ReturnType<typeof miSessionExpiry> = "valid";
   private credentialError: string | null = null;
   private credentialsReady = this.loadedSettings.hasLegacyCredentials;
   private isLoadingCredentials = false;
@@ -677,8 +535,12 @@ export class MenuMijiaWindowsApp {
   private pointerIsDown = false;
   private lastUndoAction: UndoAction | null = null;
   private qrTicket: QRLoginTicket | null = null;
-  private qrStatusText = t("点击下方按钮获取安全二维码，用手机「米家 App → 扫一扫」即可同步真实全屋设备。");
-  private isPollingQR = false;
+  private qrDeadline = 0;
+  private qrAttempt: AbortController | null = null;
+  private isRenewingMiSession = false;
+  private qrStatusText = "";
+
+  private get isPollingQR(): boolean { return this.qrAttempt !== null; }
   /** Latest GitHub release found by the daily check (#39); shown in settings and the tray menu. */
   private activeLiveCameraId: string | null = null;
   /**
@@ -737,15 +599,19 @@ export class MenuMijiaWindowsApp {
     this.applyTemperatureSetting();
     const haCache = this.settings.cachedHAHome?.identity === homeAssistantIdentity(this.settings.haBaseURL, this.settings.haToken) ? this.settings.cachedHAHome.home : null;
     this.devices = this.settings.connectionMode === "xiaomiCloud"
-      ? structuredClone(this.settings.cachedXiaomiDevices)
-      : this.settings.connectionMode === "homeAssistant" ? structuredClone(haCache?.devices ?? []) : demoDevices();
-    this.scenes = this.settings.connectionMode === "homeAssistant" ? structuredClone(haCache?.scenes ?? []) : this.settings.connectionMode === "demo" ? demoScenes() : [];
+      ? structuredClone(this.settings.cachedXiaomiDevices) : structuredClone(haCache?.devices ?? []);
+    this.scenes = this.settings.connectionMode === "homeAssistant" ? structuredClone(haCache?.scenes ?? []) : [];
     this.environmentReadings = this.settings.connectionMode === "homeAssistant" ? structuredClone(haCache?.environmentReadings ?? []) : [];
     this.initializeCredentials();
     this.submitServiceEndpoints();
 
     if (!this.settings.hasCompletedOnboarding && !this.settings.miSession) {
       this.activeSheet = "onboarding";
+    }
+
+    if (this.settings.connectionMode === "homeAssistant" && this.settings.haBaseURL && this.settings.haToken) {
+      this.activeSheet = "none";
+      void this.refreshHADevices();
     }
 
     this.bindGlobalKeys();
@@ -804,9 +670,20 @@ export class MenuMijiaWindowsApp {
         this.settings.openRouterApiKey = credentials.assistantApiKey;
       }
       if (this.settings.miSession) {
+        if (this.loadedSettings.migrateDemo && !this.settings.hasCompletedOnboarding && this.settings.connectionMode === "homeAssistant") {
+          this.settings.connectionMode = "xiaomiCloud";
+          this.devices = structuredClone(this.settings.cachedXiaomiDevices);
+          this.scenes = [];
+          this.environmentReadings = [];
+        }
         this.settings.hasCompletedOnboarding = true;
         this.settings.miCloudRegion = normalizeMiCloudRegion(this.settings.miSession.region);
         if (this.activeSheet === "onboarding") this.activeSheet = "none";
+      }
+
+      if (this.settings.connectionMode === "homeAssistant" && this.settings.haBaseURL && this.settings.haToken && this.activeSheet === "onboarding") {
+        this.settings.hasCompletedOnboarding = true;
+        this.activeSheet = "none";
       }
       this.submitServiceEndpoints();
       writeSettingsForStorage(this.settings);
@@ -896,6 +773,7 @@ export class MenuMijiaWindowsApp {
   }
 
   private openSettingsSheet(): void {
+    this.cancelXiaomiQRLogin();
     this.activeSheet = "settings";
     invokeTauriVoid("set_pin_popover", { pin: true });
     this.render();
@@ -994,10 +872,14 @@ export class MenuMijiaWindowsApp {
           return;
         }
         if (this.activeSheet !== "none") {
+          this.cancelXiaomiQRLogin();
           this.activeSheet = "none";
           this.isRecordingHotkey = false;
           this.hotkeyNeedsHint = false;
           invokeTauriVoid("set_pin_popover", { pin: false });
+          this.render();
+        } else if (this.isRenewingMiSession) {
+          this.cancelXiaomiQRLogin();
           this.render();
         } else if (this.isDeviceSearchOpen) {
           e.preventDefault();
@@ -1021,6 +903,9 @@ export class MenuMijiaWindowsApp {
       }
 
       const now = Date.now();
+      if (this.miExpiry !== this.lastRenderedExpiry) this.queueBackgroundRender();
+      const countdown = this.root.querySelector("[data-qr-countdown]");
+      if (countdown) countdown.textContent = this.qrCountdown;
       if (this.credentialRetryAt !== null && now >= this.credentialRetryAt && !this.isPollingQR) {
         this.retryCredentials();
       }
@@ -1036,7 +921,7 @@ export class MenuMijiaWindowsApp {
       }
 
       if (
-        (this.settings.connectionMode === "homeAssistant" || this.settings.connectionMode === "xiaomiCloud" && this.settings.miSession && !this.cloudError?.requiresLogin) &&
+        (this.settings.connectionMode === "homeAssistant" || this.settings.miSession && this.miExpiry !== "expired") &&
         this.activeSheet === "none" &&
         !this.isSyncingCloud &&
         !this.isPollingQR &&
@@ -1194,6 +1079,7 @@ export class MenuMijiaWindowsApp {
     if (this.settings.connectionMode === "homeAssistant") return this.refreshHADevices(silent);
     if (!this.settings.miSession || this.settings.connectionMode !== "xiaomiCloud" || this.isSyncingCloud) return;
     const session = this.settings.miSession;
+    if (miSessionExpiry(session) === "expired" || (silent && this.cloudError?.requiresLogin)) return;
     const previousPresentation = this.cloudPresentationFingerprint();
     const previousStructure = this.cloudPanelStructureFingerprint();
     const stateRevisionAtStart = this.localControlRevision;
@@ -1947,7 +1833,6 @@ export class MenuMijiaWindowsApp {
 
   private async dispatchCloudCommand(command: DeviceCommand): Promise<void> {
     const sourceRevision = this.sourceRevision;
-    if (this.settings.connectionMode === "demo") return;
     if (this.settings.connectionMode === "homeAssistant") {
       const client = new HomeAssistantClient(this.settings.haBaseURL, this.settings.haToken);
       await this.endpointSubmission;
@@ -1955,6 +1840,7 @@ export class MenuMijiaWindowsApp {
       return client.execute(command);
     }
     if (!this.settings.miSession) throw new Error(t("请先扫码登录米家"));
+    if (this.miExpiry === "expired") throw new Error(t("米家登录已过期，请重新扫码"));
     const session = this.settings.miSession;
     const dev = this.devices.find((d) => {
       const k = d.kind;
@@ -1982,33 +1868,64 @@ export class MenuMijiaWindowsApp {
     }
   }
 
+  private get miExpiry(): ReturnType<typeof miSessionExpiry> {
+    if (this.settings.connectionMode !== "xiaomiCloud") return "valid";
+    return this.cloudError?.requiresLogin ? "expired" : miSessionExpiry(this.settings.miSession);
+  }
+
+  private get qrCountdown(): string {
+    return t("二维码有效剩余 {seconds} 秒", { seconds: Math.max(0, Math.ceil((this.qrDeadline - Date.now()) / 1000)) });
+  }
+
+  private cancelXiaomiQRLogin(): void {
+    this.qrAttempt?.abort();
+    this.qrAttempt = null;
+    this.qrTicket = null;
+    this.qrStatusText = "";
+    this.isRenewingMiSession = false;
+    if (this.activeSheet === "none") invokeTauriVoid("set_pin_popover", { pin: this.isEditingLayout });
+  }
+
   private async startXiaomiQRLogin(): Promise<void> {
-    if (this.isPollingQR) return;
-    this.isPollingQR = true;
+    this.qrAttempt?.abort();
+    const attempt = new AbortController();
+    this.qrAttempt = attempt;
+    this.qrTicket = null;
     this.qrStatusText = t("正在获取小米安全登录二维码...");
     invokeTauriVoid("set_pin_popover", { pin: true });
     this.render();
 
     try {
-      const login = new MiAccountLogin(this.transport, this.settings.miCloudRegion);
+      const previous = this.settings.miSession;
+      const region = this.isRenewingMiSession ? previous?.region ?? this.settings.miCloudRegion : this.settings.miCloudRegion;
+      const login = new MiAccountLogin(this.transport, region);
       const ticket = await login.start();
+      if (this.qrAttempt !== attempt) return;
       this.qrTicket = ticket;
+      this.qrDeadline = Date.now() + ticket.timeout * 1000;
       this.qrStatusText = t("请打开手机「米家 App → 我的 → 右上角扫一扫」确认登录");
       this.render();
 
-      const session = await login.waitForScan(ticket);
+      const session = await login.waitForScan(ticket, attempt.signal);
+      if (this.qrAttempt !== attempt) return;
+      const retainDevices = this.settings.connectionMode === "xiaomiCloud" && previous?.userId === session.userId && previous.region === session.region;
       this.invalidateSourceControl();
       // The account-level passToken is never persisted (#27).
       this.settings.miSession = sessionWithoutPassToken(session);
       this.settings.miCloudRegion = normalizeMiCloudRegion(session.region);
       this.settings.connectionMode = "xiaomiCloud";
       this.settings.hasCompletedOnboarding = true;
-      // Clear fake demo devices immediately upon real Xiaomi login
-      this.devices = [];
+      if (!retainDevices) {
+        this.devices = [];
+        this.settings.cachedXiaomiDevices = [];
+        this.settings.selectedHomeId = null;
+        this.homes = [];
+      }
       this.scenes = [];
+      this.environmentReadings = [];
       this.selectedRoom = "全部";
       this.activeSheet = "none";
-      this.qrTicket = null;
+      this.cancelXiaomiQRLogin();
       this.saveSettings();
 
       this.qrStatusText = t("已连接小米账号 {user}", { user: maskedMiUserId(session.userId) });
@@ -2020,19 +1937,22 @@ export class MenuMijiaWindowsApp {
 
       await this.refreshDevices(false);
     } catch (err) {
+      if (this.qrAttempt !== attempt) return;
+      this.qrTicket = null;
       const msg = err instanceof Error ? err.message : String(err);
       this.qrStatusText = t("扫码未完成：{message}", { message: msg });
     } finally {
-      this.isPollingQR = false;
-      invokeTauriVoid("set_pin_popover", { pin: false });
-      this.render();
+      if (this.qrAttempt === attempt) {
+        this.qrAttempt = null;
+        this.render();
+      }
     }
   }
 
   private get statusSummaryText(): string {
     if (this.settings.connectionMode === "homeAssistant") return this.isSyncingCloud ? "Home Assistant · Connecting" : `Home Assistant · ${this.onlineDeviceCount} online`;
     if (this.settings.connectionMode === "xiaomiCloud") {
-      if (this.cloudError) return t("同步异常 · 显示上次设备状态");
+      if (this.cloudError || this.miExpiry === "expired") return t("同步异常 · 显示上次设备状态");
       if (this.isSyncingCloud && this.devices.length === 0) {
         return t("正在从小米云端同步真实设备...");
       }
@@ -2041,7 +1961,7 @@ export class MenuMijiaWindowsApp {
       }
       return t("全屋待机 · {online} 台实时在线", { online: this.onlineDeviceCount });
     }
-    return t("演示预览 · 点击下方「扫码直连」同步你的真机");
+    return "";
   }
 
   private get skin(): AppSkin {
@@ -2166,7 +2086,10 @@ export class MenuMijiaWindowsApp {
   }
 
   private renderNow(): void {
-    const isDemo = this.settings.connectionMode === "demo";
+    const miExpiry = this.miExpiry;
+    this.lastRenderedExpiry = miExpiry;
+    const isMiCloud = this.settings.connectionMode === "xiaomiCloud";
+    const isConnected = isMiCloud ? Boolean(this.settings.miSession) : Boolean(this.settings.haBaseURL && this.settings.haToken);
     const activeUndo =
       this.lastUndoAction && this.lastUndoAction.expiresAtMs > Date.now()
         ? this.lastUndoAction
@@ -2190,8 +2113,8 @@ export class MenuMijiaWindowsApp {
                         </button>`
                       : `<span class="cc-home-title">${this.escapeHtml(this.homeTitle)}</span>`
                   }
-                  <span class="cc-mode-pill ${isDemo ? "is-demo" : "is-cloud"}">
-                    ${isDemo ? t("演示预览") : this.settings.connectionMode === "homeAssistant" ? "Home Assistant" : t("Miot 直连")}
+                  <span class="cc-mode-pill is-cloud">
+                    ${isMiCloud ? t("Miot 直连") : "Home Assistant"}
                   </span>
                 </div>
                 <div class="cc-subtitle">${this.escapeHtml(this.isEditingLayout ? t("拖动卡片排序 · 点右下角圆弧手柄改大小") : this.statusSummaryText)}</div>
@@ -2252,10 +2175,15 @@ export class MenuMijiaWindowsApp {
           <div class="cc-feedback-row"><span class="cc-feedback-text">${this.escapeHtml(this.credentialError)}</span>
           <button class="cc-inline-pill" id="btn-retry-credentials">${t("重试")}</button></div>
         </div></section>` : ""}
-        ${this.cloudError && this.settings.connectionMode === "xiaomiCloud" ? `<section class="cc-search-section"><div class="cc-feedback-card is-error" role="alert" data-cloud-error>
+        ${this.cloudError && isMiCloud && miExpiry !== "expired" ? `<section class="cc-search-section"><div class="cc-feedback-card is-error" role="alert" data-cloud-error>
           <div class="cc-feedback-row"><span class="cc-feedback-text">${this.escapeHtml(this.cloudError.text)}</span>
-          <button class="cc-inline-pill" id="btn-cloud-resync">${t("重新同步设备")}</button>
-          ${this.cloudError.requiresLogin ? `<button class="cc-inline-pill" id="btn-cloud-rescan">${t("扫码直连")}</button>` : ""}</div>
+          <button class="cc-inline-pill" id="btn-cloud-resync">${t("重新同步设备")}</button></div>
+        </div></section>` : ""}
+
+        ${miExpiry !== "valid" ? `<section class="cc-search-section"><div class="cc-feedback-card ${miExpiry === "expired" ? "is-error" : ""}" role="status" ${miExpiry === "expired" ? "data-cloud-error" : "data-mi-expiring"}>
+          <div class="cc-feedback-row"><span class="cc-feedback-text">${this.escapeHtml(miExpiry === "expired" ? t("米家登录已过期，请重新扫码") : t("米家授权将在 3 天内到期"))}</span>
+          ${this.cloudError?.requiresLogin && miSessionExpiry(this.settings.miSession) !== "expired" && !this.isRenewingMiSession ? `<button class="cc-inline-pill" id="btn-cloud-resync">${t("重新同步设备")}</button>` : ""}
+          ${this.isRenewingMiSession ? "" : `<button class="cc-inline-pill" id="btn-cloud-rescan">${t("重新扫码")}</button>`}</div>
         </div></section>` : ""}
 
         ${this.haConnectionError ? `<div class="cc-feedback-card is-error" role="alert" data-ha-error><span class="cc-feedback-badge">Home Assistant</span><span class="cc-feedback-text">${this.escapeHtml(this.haConnectionError)}</span></div>` : ""}
@@ -2305,6 +2233,7 @@ export class MenuMijiaWindowsApp {
         <div class="cc-divider"></div>
 
         <main class="cc-scroll-area">
+          ${this.isRenewingMiSession ? `<section class="cc-feedback-card cc-renewal-card" aria-label="${t("续签米家授权")}">${this.renderQRForm()}</section>` : ""}
           ${this.renderDeviceGrid()}
         </main>
 
@@ -2312,19 +2241,19 @@ export class MenuMijiaWindowsApp {
 
         <footer class="cc-footer">
           <div class="cc-footer-status">
-            <span class="cc-status-dot ${this.isSyncingCloud ? "is-syncing" : this.settings.connectionMode === "xiaomiCloud" && this.cloudError ? "is-error" : this.settings.connectionMode === "homeAssistant" ? (this.haConnectionError || !this.settings.haBaseURL || !this.settings.haToken ? "is-demo" : "is-online") : isDemo ? "is-demo" : "is-online"}"></span>
+            <span class="cc-status-dot ${this.isSyncingCloud ? "is-syncing" : this.cloudError || miExpiry === "expired" || this.haConnectionError ? "is-error" : isConnected ? "is-online" : "is-demo"}"></span>
             <span class="cc-footer-label">
               ${
                 this.settings.connectionMode === "xiaomiCloud" && this.settings.miSession
                   ? t("米家账号 {user} · {count} 台设备", { user: maskedMiUserId(this.settings.miSession.userId), count: this.devices.length })
-                  : this.settings.connectionMode === "homeAssistant" ? `Home Assistant · ${this.devices.length}` : t("演示模式 · 未连接米家云")
+                  : isMiCloud ? t("未连接米家云") : `Home Assistant · ${this.devices.length}`
               }
             </span>
           </div>
 
           <div class="cc-footer-actions">
             ${
-              this.settings.connectionMode !== "homeAssistant" && (!this.settings.miSession || isDemo)
+              isMiCloud && !this.settings.miSession
                 ? `<button class="cc-footer-pill is-accent" id="btn-footer-qr" title="${t("用手机米家 App 扫码直连真实设备")}">
                     ${SF_ICONS.qrcode}
                     <span>${t("扫码直连")}</span>
@@ -2488,7 +2417,8 @@ export class MenuMijiaWindowsApp {
       .join("");
   }
 
-  private devicePaletteClass(dev: SmartDevice): string {
+  private devicePaletteClass(dev: SmartDevice, switchType?: HASwitchType): string {
+    if (switchType) return { light: "palette-amber", fan: "palette-mint", toggle: "palette-blue", outlet: "palette-green" }[switchType];
     switch (dev.kind.kind) {
       case "light":
         return "palette-amber";
@@ -2507,7 +2437,8 @@ export class MenuMijiaWindowsApp {
     }
   }
 
-  private deviceSvgIcon(dev: SmartDevice): string {
+  private deviceSvgIcon(dev: SmartDevice, switchType?: HASwitchType): string {
+    if (switchType) return { light: SF_ICONS.lightbulbFill, fan: SF_ICONS.fanbladesFill, toggle: SF_ICONS.power, outlet: SF_ICONS.powerplugFill }[switchType];
     switch (dev.kind.kind) {
       case "light":
         return SF_ICONS.lightbulbFill;
@@ -2524,6 +2455,12 @@ export class MenuMijiaWindowsApp {
       case "sensor":
         return SF_ICONS.sensorFill;
     }
+  }
+
+  private haSwitchKey(dev: SmartDevice): string | null {
+    if (this.settings.connectionMode !== "homeAssistant" || dev.kind.kind !== "light" || !isSwitchLight(dev.kind)) return null;
+    const origin = homeAssistantOrigin(this.settings.haBaseURL);
+    return origin ? `${origin}|${dev.kind.entityId}` : null;
   }
 
   private renderDeviceTile(dev: SmartDevice, span: number, index: number): string {
@@ -2543,16 +2480,18 @@ export class MenuMijiaWindowsApp {
     const isExpanded = this.expandedDeviceId === dev.id || size === "panel";
     const isOn = isDeviceActiveOn(dev);
     const kind = dev.kind.kind;
-    const palette = this.devicePaletteClass(dev);
-    const svg = this.deviceSvgIcon(dev);
-    const hasDrawer = kind === "light" || kind === "climate" || kind === "fan" || kind === "camera";
+    const switchKey = this.haSwitchKey(dev);
+    const switchType = switchKey ? this.settings.haSwitchTypes[switchKey] ?? "light" : undefined;
+    const palette = this.devicePaletteClass(dev, switchType);
+    const svg = this.deviceSvgIcon(dev, switchType);
+    const hasDrawer = (kind === "light" && !isSwitchLight(dev.kind)) || kind === "climate" || kind === "fan" || kind === "camera";
     const subtitle =
       this.selectedRoom === "全部"
         ? `${dev.roomName} · ${deviceStatusSummary(dev)}`
         : deviceStatusSummary(dev);
 
     const dim = this.dimPreview?.id === dev.id ? this.dimPreview.percent : null;
-    const fill = kind === "light" && this.skin !== "classic" && !isExpanded
+    const fill = kind === "light" && hasDrawer && this.skin !== "classic" && !isExpanded
       ? dim ?? (isOn && dev.kind.kind === "light" ? dev.kind.brightnessPercent ?? 100 : 0)
       : 0;
     const shownSubtitle = dim !== null ? t("亮度 {percent}%", { percent: dim }) : subtitle;
@@ -2596,6 +2535,9 @@ export class MenuMijiaWindowsApp {
               : ""
           }
         </div>
+        ${this.isEditingLayout && switchKey ? `<select class="cc-input cc-switch-type" data-ha-switch-type="${this.escapeHtml(dev.id)}" aria-label="${this.escapeHtml(t("{name} 的开关类型", { name: dev.name }))}">
+          ${Object.entries(HA_SWITCH_TYPES).map(([type, label]) => `<option value="${type}" ${type === switchType ? "selected" : ""}>${t(label)}</option>`).join("")}
+        </select>` : ""}
         ${isExpanded && hasDrawer ? this.renderDeviceDrawer(dev) : ""}
       </div>
     `;
@@ -3387,7 +3329,6 @@ export class MenuMijiaWindowsApp {
     const k = dev.kind;
     const id = this.escapeHtml(dev.id);
     const customURL = this.cameraStreamURLs[dev.id] ?? "";
-    const isNight = k.nightShot?.toLowerCase() === "on";
     const motionOn = Boolean(k.isMotionDetectionOn);
 
     let viewportHtml = "";
@@ -3415,20 +3356,6 @@ export class MenuMijiaWindowsApp {
       viewportHtml = isImg
         ? `<div class="cc-camera-stage"><img id="cc-camera-live-img" src="${safeURL}" alt="${this.escapeHtml(dev.name)}" style="max-width:100%;border-radius:10px;" /></div>`
         : `<div class="cc-camera-stage"><video id="cc-camera-video" src="${safeURL}" controls autoplay muted playsinline preload="auto" style="width:100%;border-radius:10px;background:#090d16;"></video></div>`;
-    } else if (this.settings.connectionMode === "demo") {
-      viewportHtml = `
-        <div class="cc-camera-stage is-demo" style="padding:18px;border-radius:12px;background:${isNight ? "linear-gradient(135deg,#072219,#03110c)" : "linear-gradient(135deg,#10233d,#091224)"};color:#fff;text-align:center;">
-          <div style="display:flex;justify-content:space-between;font-size:11px;opacity:0.85;margin-bottom:16px;">
-            <span>● ${isNight ? "LIVE · IR NIGHT 2K" : "LIVE · 2K HDR · 25fps"}</span>
-            <span>${this.escapeHtml(dev.roomName)}</span>
-          </div>
-          <div style="padding:20px 8px;">
-            <div style="width:36px;height:36px;margin:0 auto 10px;color:${isNight ? "#4ade80" : "#38bdf8"};">${SF_ICONS.videoFill}</div>
-            <strong style="display:block;font-size:14px;margin-bottom:4px;">${this.escapeHtml(dev.name)} · ${t("实时看护小窗预览")}</strong>
-            <small style="opacity:0.76;">${motionOn ? t("AI 移动与看护侦测中 · 画面正常") : t("实时画面流已就绪 · 窗口已置顶")}</small>
-          </div>
-        </div>
-      `;
     } else {
       viewportHtml = `
         <div class="cc-camera-stage is-error" style="padding:16px;text-align:center;">
@@ -3485,6 +3412,19 @@ export class MenuMijiaWindowsApp {
       </div>
     `;
   }
+  private renderQRForm(label = t("获取米家登录二维码")): string {
+    const buttonLabel = this.qrTicket ? t("刷新二维码") : this.isPollingQR ? t("正在获取小米安全登录二维码...") : this.qrStatusText ? t("重试获取二维码") : label;
+    return `<div class="cc-qr-box">
+      ${this.qrTicket ? `<div class="cc-qr-frame"><img src="${this.escapeHtml(this.qrTicket.qrImageURL)}" alt="${t("米家登录二维码")}" /></div>
+        <div class="cc-qr-status" data-qr-countdown>${this.escapeHtml(this.qrCountdown)}</div>` : ""}
+      ${this.qrStatusText ? `<div class="cc-qr-status" role="status">${this.escapeHtml(this.qrStatusText)}</div>` : ""}
+      <div class="cc-feedback-row">
+        <button class="cc-btn-primary" id="btn-start-qr" ${this.isPollingQR && !this.qrTicket ? "disabled" : ""}>${SF_ICONS.qrcode}<span>${buttonLabel}</span></button>
+        ${this.isRenewingMiSession || this.isPollingQR || this.qrStatusText ? `<button class="cc-btn-secondary" id="btn-cancel-qr">${t("取消")}</button>` : ""}
+      </div>
+    </div>`;
+  }
+
   private renderOnboardingModal(): string {
     return `
       <div class="cc-sheet-backdrop">
@@ -3511,24 +3451,10 @@ export class MenuMijiaWindowsApp {
             <p class="cc-field-hint">${t("欧洲、印度、俄罗斯、新加坡、美区的米家账号请先选择对应地区，再扫码登录。")}</p>
           </div>
 
-          <div class="cc-qr-box">
-            <button class="cc-btn-primary is-full" id="btn-start-qr" ${this.isPollingQR ? "disabled" : ""}>
-              ${SF_ICONS.qrcode}
-              <span>${this.isPollingQR ? t("正在等待手机米家扫码确认...") : t("获取米家登录二维码")}</span>
-            </button>
-            <div class="cc-qr-status">${this.escapeHtml(this.qrStatusText)}</div>
-            ${
-              this.qrTicket
-                ? `<div class="cc-qr-frame">
-                    <img src="${this.escapeHtml(this.qrTicket.qrImageURL)}" alt="Xiaomi QR" />
-                  </div>`
-                : ""
-            }
-          </div>
+          ${this.renderQRForm()}
 
           <div class="cc-sheet-footer">
-            <button class="cc-btn-secondary" id="btn-close-onboarding-alt">${t("先看演示预览")}</button>
-            <button class="cc-btn-primary" id="btn-finish-onboarding">${t("进入控制中心")}</button>
+            <button class="cc-btn-secondary" id="btn-setup-ha">${t("设置 Home Assistant")}</button>
           </div>
         </div>
       </div>
@@ -3682,15 +3608,9 @@ export class MenuMijiaWindowsApp {
                 class="cc-seg-pill ${this.settings.connectionMode === "xiaomiCloud" ? "is-active" : ""}"
                 data-conn-mode="xiaomiCloud"
               >
-                米家云真实设备
+                ${t("米家云")}
               </button>
               <button class="cc-seg-pill ${this.settings.connectionMode === "homeAssistant" ? "is-active" : ""}" data-conn-mode="homeAssistant">Home Assistant</button>
-              <button
-                class="cc-seg-pill ${this.settings.connectionMode === "demo" ? "is-active" : ""}"
-                data-conn-mode="demo"
-              >
-                演示设备预览
-              </button>
             </div>
           </div>
           <div class="cc-field">
@@ -3710,24 +3630,7 @@ export class MenuMijiaWindowsApp {
             <p class="cc-field-hint">当前选择：${this.escapeHtml(miCloudRegionLabel(this.settings.miCloudRegion))}。切换后请重新扫码登录该地区的米家账号；已登录会话仍使用登录时的地区。</p>
           </div>
 
-          <div class="cc-qr-box">
-            <button class="cc-btn-primary is-full" id="btn-start-qr" ${this.isPollingQR ? "disabled" : ""}>
-              ${SF_ICONS.qrcode}
-              <span>
-                ${
-                  this.settings.miSession
-                    ? t("切换/重新扫码 (已登录 {user})", { user: maskedMiUserId(this.settings.miSession.userId) })
-                    : t("获取米家登录二维码")
-                }
-              </span>
-            </button>
-            <div class="cc-qr-status">${this.escapeHtml(this.qrStatusText)}</div>
-            ${
-              this.qrTicket
-                ? `<div class="cc-qr-frame"><img src="${this.escapeHtml(this.qrTicket.qrImageURL)}" alt="Xiaomi QR" /></div>`
-                : ""
-            }
-          </div>
+          ${this.renderQRForm(this.settings.miSession ? t("切换/重新扫码 (已登录 {user})", { user: maskedMiUserId(this.settings.miSession.userId) }) : undefined)}
 
           <div class="cc-field">
             <label>${t("「全关」包含哪些设备（插座、扫地机默认不包含）")}</label>
@@ -3757,11 +3660,23 @@ export class MenuMijiaWindowsApp {
   }
 
   private bindEvents(): void {
+    this.root.querySelectorAll<HTMLSelectElement>("[data-ha-switch-type]").forEach((select) => {
+      select.addEventListener("change", () => {
+        const dev = this.devices.find((device) => device.id === select.dataset.haSwitchType);
+        const key = dev ? this.haSwitchKey(dev) : null;
+        if (!key || !isHASwitchType(select.value)) return;
+        if (select.value === "light") delete this.settings.haSwitchTypes[key];
+        else this.settings.haSwitchTypes[key] = select.value;
+        this.saveSettings();
+        this.render();
+      });
+    });
     this.root.querySelector("#btn-retry-credentials")?.addEventListener("click", () => this.retryCredentials());
     this.root.querySelector("#btn-cloud-resync")?.addEventListener("click", () => { void this.refreshDevices(false); });
     this.root.querySelector("#btn-cloud-rescan")?.addEventListener("click", () => {
-      this.activeSheet = "onboarding";
+      this.isRenewingMiSession = true;
       void this.startXiaomiQRLogin();
+      this.root.querySelector(".cc-renewal-card")?.scrollIntoView({ block: "nearest" });
     });
     this.root.querySelector<HTMLInputElement>("#settings-autostart")?.addEventListener("change", (event) => {
       void this.setAutostart((event.currentTarget as HTMLInputElement).checked);
@@ -4159,7 +4074,7 @@ export class MenuMijiaWindowsApp {
             toggleDeviceById(id);
           }
           this.openCameraLiveView(id);
-        } else if (k === "light" || k === "climate" || k === "fan") {
+        } else if ((k === "light" && !isSwitchLight(dev.kind)) || k === "climate" || k === "fan") {
           this.expandedDeviceId = this.expandedDeviceId === id ? null : id;
           this.render();
         } else {
@@ -4401,6 +4316,7 @@ export class MenuMijiaWindowsApp {
 
     this.root.querySelectorAll<HTMLSelectElement>("[data-mi-region]").forEach((select) => {
       select.addEventListener("change", () => {
+        this.cancelXiaomiQRLogin();
         this.settings.miCloudRegion = normalizeMiCloudRegion(select.value);
         this.saveSettings();
         this.render();
@@ -4410,8 +4326,13 @@ export class MenuMijiaWindowsApp {
     this.root.querySelector("#btn-start-qr")?.addEventListener("click", () => {
       void this.startXiaomiQRLogin();
     });
+    this.root.querySelector("#btn-cancel-qr")?.addEventListener("click", () => {
+      this.cancelXiaomiQRLogin();
+      this.render();
+    });
 
     const closeOnboarding = () => {
+      this.cancelXiaomiQRLogin();
       this.settings.hasCompletedOnboarding = true;
       this.saveSettings();
       this.activeSheet = "none";
@@ -4420,10 +4341,13 @@ export class MenuMijiaWindowsApp {
     };
 
     this.root.querySelector("#btn-close-onboarding")?.addEventListener("click", closeOnboarding);
-    this.root.querySelector("#btn-close-onboarding-alt")?.addEventListener("click", closeOnboarding);
-    this.root.querySelector("#btn-finish-onboarding")?.addEventListener("click", closeOnboarding);
+    this.root.querySelector("#btn-setup-ha")?.addEventListener("click", () => {
+      this.cancelXiaomiQRLogin();
+      this.openSettingsSheet();
+    });
 
     this.root.querySelector("#btn-close-settings")?.addEventListener("click", () => {
+      this.cancelXiaomiQRLogin();
       this.activeSheet = "none";
       this.isRecordingHotkey = false;
       this.hotkeyNeedsHint = false;
@@ -4433,19 +4357,18 @@ export class MenuMijiaWindowsApp {
 
     this.root.querySelectorAll<HTMLElement>("[data-conn-mode]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const mode = btn.dataset.connMode as ConnectionMode | undefined;
-        if (!mode) return;
+        const mode = btn.dataset.connMode;
+        if (mode !== "xiaomiCloud" && mode !== "homeAssistant") return;
+        this.cancelXiaomiQRLogin();
         this.localControlRevision += 1;
         this.invalidateSourceControl();
         this.environmentReadings = [];
         this.homes = [];
         this.replyBanner = null;
         this.settings.connectionMode = mode;
+        this.settings.hasCompletedOnboarding = true;
         this.selectedRoom = "全部";
-        if (mode === "demo") {
-          this.devices = demoDevices();
-          this.scenes = demoScenes();
-        } else if (mode === "xiaomiCloud") {
+        if (mode === "xiaomiCloud") {
           this.devices = structuredClone(this.settings.cachedXiaomiDevices);
           this.scenes = [];
           if (this.settings.miSession) {
@@ -4467,6 +4390,8 @@ export class MenuMijiaWindowsApp {
     });
 
     this.root.querySelector("#btn-save-settings")?.addEventListener("click", () => {
+      this.cancelXiaomiQRLogin();
+      this.settings.hasCompletedOnboarding = true;
       const haUrl = this.root.querySelector<HTMLInputElement>("#settings-ha-url");
       const haToken = this.root.querySelector<HTMLInputElement>("#settings-ha-token");
       if (haUrl) {
@@ -4687,7 +4612,7 @@ export class MenuMijiaWindowsApp {
         return;
       }
       const el = (e.target as HTMLElement).closest<HTMLElement>("[data-tile-id]");
-      if (!el || (e.target as HTMLElement).closest(".cc-resize-handle, input")) return;
+      if (!el || (e.target as HTMLElement).closest(".cc-resize-handle, input, select")) return;
       const id = el.dataset.tileId as string;
       const timer = this.isEditingLayout
         ? 0
@@ -4745,7 +4670,7 @@ export class MenuMijiaWindowsApp {
       }
       const dev = this.devices.find((d) => d.id === press?.id);
       const isExpanded = dev ? (this.expandedDeviceId === dev.id || this.tileSize(dev) === "panel") : false;
-      const canDim = this.skin !== "classic" && !isExpanded && dev?.kind.kind === "light" && dev.isOnline;
+      const canDim = this.skin !== "classic" && !isExpanded && dev?.kind.kind === "light" && !isSwitchLight(dev.kind) && dev.isOnline;
       if (!press.dimming && moved > 8) {
         window.clearTimeout(press.timer);
         if (canDim && Math.abs(dx) > Math.abs(dy)) press.dimming = true; else { press = null; return; }
@@ -4819,7 +4744,7 @@ export class MenuMijiaWindowsApp {
         return;
       }
       if (this.suppressNextClick || this.isEditingLayout) {
-        if ((e.target as HTMLElement).closest("[data-tile-id]") && !(e.target as HTMLElement).closest(".cc-resize-handle")) {
+        if ((e.target as HTMLElement).closest("[data-tile-id]") && !(e.target as HTMLElement).closest(".cc-resize-handle, select")) {
           e.stopPropagation();
           e.preventDefault();
         }

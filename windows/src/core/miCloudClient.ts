@@ -41,6 +41,16 @@ export interface MiSession {
   readonly serviceToken: string;
   readonly passToken: string;
   readonly region: string;
+  readonly expiresAt?: number;
+}
+
+const SESSION_WARNING_MS = 3 * 24 * 60 * 60 * 1000;
+
+export function miSessionExpiry(session: MiSession | null, now = Date.now()): "valid" | "expiringSoon" | "expired" {
+  const expiresAt = session?.expiresAt;
+  if (expiresAt === undefined) return "valid";
+  if (now >= expiresAt) return "expired";
+  return expiresAt - now <= SESSION_WARNING_MS ? "expiringSoon" : "valid";
 }
 
 export function maskedMiUserId(userId: string): string {
@@ -167,12 +177,8 @@ export class MiAccountLogin {
       throw new MiCloudError("badResponse", `缺少二维码字段 (code ${code})`);
     }
     const timeoutRaw = json["timeout"];
-    const timeout =
-      typeof timeoutRaw === "number"
-        ? timeoutRaw
-        : typeof timeoutRaw === "string"
-          ? Number(timeoutRaw) || 300
-          : 300;
+    const seconds = typeof timeoutRaw === "number" || typeof timeoutRaw === "string" ? Number(timeoutRaw) : NaN;
+    const timeout = Number.isFinite(seconds) && seconds > 0 ? seconds : 300;
     return { qrImageURL: qr, loginURL: loginUrl, longPollURL: lp, timeout };
   }
 
@@ -205,7 +211,7 @@ export class MiAccountLogin {
     const deadline = Date.now() + ticket.timeout * 1000;
     let scanned: ReturnType<typeof MiAccountLogin.parseScanResult> | null = null;
     while (!scanned) {
-      if (signal?.aborted) throw new Error("Cancelled");
+      signal?.throwIfAborted();
       if (Date.now() >= deadline) {
         throw new MiCloudError("badResponse", "二维码已过期，请重新获取");
       }
@@ -213,8 +219,10 @@ export class MiAccountLogin {
         const resp = await this.transport({
           url: ticket.longPollURL,
           method: "GET",
-          timeoutMs: 15_000,
+          timeoutMs: Math.max(1, Math.min(15_000, Math.ceil(deadline - Date.now()))),
         });
+        signal?.throwIfAborted();
+        if (Date.now() >= deadline) throw new MiCloudError("badResponse", "二维码已过期，请重新获取");
         if (resp.status === 200 && resp.body.trim().length > 0) {
           scanned = MiAccountLogin.parseScanResult(resp.body);
         } else {
@@ -229,20 +237,23 @@ export class MiAccountLogin {
       }
     }
 
-    const serviceToken = await this.fetchServiceToken(scanned.location);
+    const cookie = await this.fetchServiceToken(scanned.location, signal);
+    signal?.throwIfAborted();
     return {
       userId: scanned.userId,
       cUserId: scanned.cUserId,
       ssecurity: scanned.ssecurity,
-      serviceToken,
+      serviceToken: cookie.value,
       passToken: scanned.passToken,
       region: this.region,
+      ...(cookie.expiresAt === undefined ? {} : { expiresAt: cookie.expiresAt }),
     };
   }
 
-  private async fetchServiceToken(initialLocation: string): Promise<string> {
+  private async fetchServiceToken(initialLocation: string, signal?: AbortSignal): Promise<{ value: string; expiresAt?: number }> {
     let url = initialLocation;
     for (let i = 0; i < 5; i++) {
+      signal?.throwIfAborted();
       const resp = await this.transport({
         url,
         method: "GET",
@@ -251,9 +262,22 @@ export class MiAccountLogin {
       });
       const cookieHeader =
         resp.headers["set-cookie"] ?? resp.headers["Set-Cookie"] ?? "";
-      const match = /(?:^|[;,\s])serviceToken=([^;\s,]+)/.exec(cookieHeader);
-      if (match?.[1]) {
-        return match[1];
+      for (const cookie of cookieHeader.split(/\r?\n|,\s*(?=[^;,=\s]+=)/)) {
+        const [pair, ...attributes] = cookie.trim().split(";");
+        const value = /^serviceToken=([^;\s,]+)$/.exec(pair?.trim() ?? "")?.[1];
+        if (!value) continue;
+        let maxAge = NaN;
+        let expiresAt = NaN;
+        for (const attribute of attributes) {
+          const separator = attribute.indexOf("=");
+          if (separator === -1) continue;
+          const name = attribute.slice(0, separator).trim().toLowerCase();
+          const content = attribute.slice(separator + 1).trim();
+          if (name === "max-age" && /^-?\d+$/.test(content)) maxAge = Number(content);
+          if (name === "expires") expiresAt = Date.parse(content);
+        }
+        if (Number.isFinite(maxAge)) expiresAt = Date.now() + Math.max(0, maxAge) * 1000;
+        return Number.isFinite(expiresAt) && Math.abs(expiresAt) <= 8.64e15 ? { value, expiresAt } : { value };
       }
       const nextLoc = resp.headers["location"] ?? resp.headers["Location"];
       if (resp.status >= 300 && resp.status < 400 && nextLoc) {
