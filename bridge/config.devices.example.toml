@@ -1,0 +1,71 @@
+# 复制为 config.local.toml。下方设备先注释，填写真实值后再启用。
+# 属性编号和模式枚举都需要按具体型号核对。
+[bridge]
+name = "MiOT Bridge"
+port = 51827
+state_dir = "state/production"
+# address = "192.0.2.2"
+
+[cloud]
+region = "cn"
+session_file = "cloud-session.json"
+
+# [[devices]]
+# aid = 2
+# name = "蓝牙灯"
+# kind = "light"
+# backend = "cloud"
+# did = "替换为 discover 列出的灯具 did"
+# poll_interval = 20
+# properties = { on = [2, 1] }
+# 验证开关后，再按该设备规格添加 brightness、color_temperature。
+# brightness_range = [1, 100]
+# kelvin_range = [2700, 6500]
+
+# [[devices]]
+# aid = 3
+# name = "客厅顶灯"
+# kind = "light"
+# backend = "cloud"
+# did = "填面板设备 did；每个继电器用独立 aid 和对应属性"
+# properties = { on = [2, 1] }
+
+# [[devices]]
+# aid = 5
+# name = "智能插座"
+# kind = "outlet"
+# backend = "lan"
+# host = "192.0.2.51"
+# token_env = "MI_OUTLET_TOKEN"
+# properties = { on = [2, 1], electric_power = [11, 2] }
+
+# [[devices]]
+# aid = 6
+# name = "温湿度计"
+# kind = "temperature_humidity"
+# backend = "cloud"
+# did = "替换为 discover 列出的温湿度计 did"
+# properties = { temperature = [2, 1], humidity = [2, 2], battery_level = [3, 1] }
+
+# [[devices]]
+# aid = 8
+# name = "窗帘遥控按钮"
+# kind = "momentary_switch"
+# backend = "cloud"
+# did = "替换为 discover 列出的遥控器 did"
+# properties = { command = [3, 12], status = [2, 2] }
+# command_value = 11
+
+# [[devices]]
+# aid = 4
+# name = "客厅空调"
+# kind = "climate"
+# backend = "lan"
+# host = "192.0.2.50"
+# token_env = "MI_AC_TOKEN"
+# properties = { on = [2, 1], mode = [2, 2], target_temperature = [2, 3], current_temperature = [3, 1] }
+# mode_values = { cool = 1, heat = 2 }
+# temperature_range = [16, 30, 0.5]
+# 如果该室内机的冷热模式受其他控制器统一管理，设置 control_mode = false。
+# 如果设备提供实际运行状态，在 properties 添加 activity = [siid, piid]，
+# 并添加 activity_values，例如 { idle = 0, cool = 1, heat = 2 }。

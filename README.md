@@ -40,6 +40,10 @@ Device capabilities depend on the model and backend. Xiaomi Cloud requires inter
 
 `⌥M` toggles the panel (customizable). Type or press `⌘F` to search; use `↑`/`↓` to select, Return/Space to toggle, arrow keys for details, Tab to change rooms and Esc to back out. Holding the status item or shortcut does not record audio.
 
+## HomeKit Bridge
+
+The [bridge backend](bridge/README.md) and its macOS LaunchAgent installer live in this repository. Open Settings → HomeKit Bridge to manage the service, discover Xiaomi devices, edit accessory mappings, or pair with Apple Home. Existing installations can upgrade from `bridge/` with `python3 scripts/install_macos.py --upgrade`.
+
 ## Upgrading
 
 The personal build now uses two backends. A previous Demo selection moves to a saved Xiaomi account or Home Assistant setup. Built-in automation rules and direct LG webOS control are retired.
