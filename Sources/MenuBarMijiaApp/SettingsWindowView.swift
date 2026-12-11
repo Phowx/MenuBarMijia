@@ -909,7 +909,7 @@ private struct AboutSettingsTab: View {
                             )
 
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(L10n.tr("MenuBarMijia · 本机自用版", "MenuBarMijia · Personal Build"))
+                            Text("MenuBarMijia")
                                 .font(.system(size: DesignTokens.TypeSize.body, weight: .bold))
                             Text(L10n.tr("版本 \(appVersion) (\(buildNumber))", "Version \(appVersion) (\(buildNumber))"))
                                 .font(.system(size: DesignTokens.TypeSize.caption))
@@ -921,16 +921,19 @@ private struct AboutSettingsTab: View {
 
                     }
 
-                    Link(L10n.tr("项目主页", "Repository"), destination: URL(string: "https://github.com/Phowx/MenuBarMijia")!)
-                        .font(.system(size: DesignTokens.TypeSize.caption, weight: .medium))
-
                     Text(L10n.tr(
-                        "本机自用构建，更新时重新编译并替换应用。基于 MIT 开源项目 MenuBarMijia，保留原作者署名与许可证。",
-                        "A personal local build. Rebuild and replace the app to update it. Based on the MIT-licensed MenuBarMijia project, with original attribution and license retained."
+                        "由 Phowx 维护的自用桌面智能家居控制面板，支持米家云和 Home Assistant。更新时从项目主页获取源码并重新构建。",
+                        "A desktop smart home panel maintained by Phowx for personal use, with Xiaomi Cloud and Home Assistant support. Build from the repository to update."
                     ))
                     .font(.system(size: DesignTokens.TypeSize.caption))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(spacing: 12) {
+                        Link(L10n.tr("项目主页", "Repository"), destination: URL(string: "https://github.com/Phowx/MenuBarMijia")!)
+                        Link(L10n.tr("MIT 许可证", "MIT License"), destination: URL(string: "https://github.com/Phowx/MenuBarMijia/blob/main/LICENSE")!)
+                    }
+                    .font(.system(size: DesignTokens.TypeSize.caption, weight: .medium))
                 }
 
                 SettingsSection(title: L10n.tr("退出", "Quit")) {
