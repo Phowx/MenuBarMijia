@@ -68,6 +68,11 @@ class MacInstallTest(unittest.TestCase):
             self.install()
         self.launchctl.assert_not_called()
 
+    def test_install_without_independent_cloud_session(self):
+        (self.bundle / "cloud-session.json").unlink()
+        self.assertEqual(self.install(), (1, True))
+        self.assertFalse((self.runtime / "cloud-session.json").exists())
+
     def test_upgrade_keeps_stopped_agent_and_private_state(self):
         self.install()
         state = self.runtime / "state/production/homekit.state"

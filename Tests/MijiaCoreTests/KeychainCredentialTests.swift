@@ -180,15 +180,33 @@ struct KeychainCredentialTests {
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        let session = MiSession(userId: "987654321", cUserId: "cid", ssecurity: "ssec", serviceToken: "stoken")
+        var session = MiSession(userId: "987654321", cUserId: "cid", ssecurity: "ssec", serviceToken: "stoken")
+        session.renewalToken = "account-token-fixture"
         #expect(MiSessionStore.save(session, defaults: defaults))
         let data = try #require(defaults.data(forKey: MiSessionStore.fallbackDefaultsKey))
         let stored = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
         #expect(stored["passToken"] == nil)
-        #expect(MiSessionStore.load(defaults: defaults) == session)
+        #expect(stored["renewalToken"] == nil)
+        var serviceSession = session
+        serviceSession.renewalToken = nil
+        #expect(MiSessionStore.load(defaults: defaults) == serviceSession)
 
         MiSessionStore.clear(defaults: defaults)
         #expect(MiSessionStore.load(defaults: defaults) == nil)
+    }
+
+    @Test("Service and renewal credentials round-trip together through the Keychain vault")
+    func keychainSessionWithRenewalToken() throws {
+        let storage = MemoryVaultStorage()
+        let vault = CredentialVault(storage: storage.storage)
+        var session = MiSession(userId: "42", cUserId: "c", ssecurity: "c2VjcmV0", serviceToken: "service")
+        session.renewalToken = "keychain-only-fixture"
+        #expect(MiSessionStore.save(session, vault: vault))
+
+        let reopened = CredentialVault(storage: storage.storage)
+        #expect(try MiSessionStore.loadChecked(vault: reopened) == session)
+        #expect(MiSessionStore.clear(vault: reopened))
+        #expect(try MiSessionStore.loadChecked(vault: reopened) == nil)
     }
 
     @Test("Loading a ≤1.0.6 session rewrites it without passToken, once (#27)")

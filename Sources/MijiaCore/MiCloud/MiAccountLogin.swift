@@ -23,6 +23,12 @@ public struct MiSession: Codable, Equatable, Sendable {
     public var serviceToken: String
     public var region: String
     public var expiresAt: Date?
+    // Codable is the service-session format. Only MiSessionStore's Keychain record includes this credential.
+    var renewalToken: String? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case userId, cUserId, ssecurity, serviceToken, region, expiresAt
+    }
 
     public init(userId: String, cUserId: String, ssecurity: String, serviceToken: String, region: String = "cn", expiresAt: Date? = nil) {
         self.userId = userId
@@ -54,6 +60,11 @@ public struct MiSession: Codable, Equatable, Sendable {
         let r = region.lowercased()
         return r.isEmpty || r == "cn" ? "https://api.io.mi.com/app" : "https://\(r).api.io.mi.com/app"
     }
+}
+
+enum MiSessionRenewalError: Error, Equatable {
+    case rejected
+    case invalidResponse
 }
 
 public enum MiLoginError: LocalizedError, Equatable, Sendable {
@@ -135,7 +146,12 @@ public struct MiAccountLogin: Sendable {
             do {
                 let (data, http) = try await transport.send(req)
                 if http.statusCode == 200 {
-                    scanned = try Self.parseScanResult(data)
+                    var result = try Self.parseScanResult(data)
+                    if let url = http.url ?? req.url,
+                       let cookie = Self.cookie(named: "passToken", in: http, url: url) {
+                        result.renewalToken = Self.validRenewalToken(cookie.value) ?? result.renewalToken
+                    }
+                    scanned = result
                 } else {
                     try await Task.sleep(for: .seconds(1))
                 }
@@ -144,7 +160,7 @@ public struct MiAccountLogin: Sendable {
             }
         }
         let token = try await fetchServiceToken(location: scanned!.location)
-        return MiSession(
+        var session = MiSession(
             userId: scanned!.userId,
             cUserId: scanned!.cUserId,
             ssecurity: scanned!.ssecurity,
@@ -152,6 +168,8 @@ public struct MiAccountLogin: Sendable {
             region: region,
             expiresAt: token.expiresAt
         )
+        session.renewalToken = token.renewalToken ?? scanned?.renewalToken
+        return session
     }
 
     public struct ScanResult: Equatable, Sendable {
@@ -159,6 +177,7 @@ public struct MiAccountLogin: Sendable {
         public var cUserId: String
         public var ssecurity: String
         public var location: URL
+        var renewalToken: String? = nil
     }
 
     public static func parseScanResult(_ data: Data) throws -> ScanResult {
@@ -173,18 +192,95 @@ public struct MiAccountLogin: Sendable {
             userId: userId,
             cUserId: json["cUserId"]?.idString ?? "",
             ssecurity: ssecurity,
-            location: location
+            location: location,
+            renewalToken: json["passToken"]?.stringValue.flatMap(Self.validRenewalToken)
         )
     }
 
-    private func fetchServiceToken(location: URL) async throws -> (value: String, expiresAt: Date?) {
+    static func validRenewalToken(_ value: String) -> String? {
+        guard !value.isEmpty, value.utf8.allSatisfy({ byte in
+            (0x21...0x7E).contains(byte) && ![0x22, 0x2C, 0x3B, 0x5C].contains(byte)
+        }) else { return nil }
+        return value
+    }
+
+    func renew(_ previous: MiSession) async throws -> MiSession {
+        guard let passToken = previous.renewalToken.flatMap(Self.validRenewalToken),
+              !previous.userId.isEmpty, previous.userId.utf8.allSatisfy({ (48...57).contains($0) }) else {
+            throw MiSessionRenewalError.rejected
+        }
+        var request = URLRequest(url: URL(string: "https://account.xiaomi.com/pass/serviceLogin?_json=true&sid=xiaomiio")!)
+        request.setValue("userId=\(previous.userId); passToken=\(passToken)", forHTTPHeaderField: "Cookie")
+        let (data, response) = try await redirectlessTransport.send(request)
+        if [401, 403].contains(response.statusCode) { throw MiSessionRenewalError.rejected }
+        guard response.statusCode == 200, let reply = MiResponseText.parseJSON(data) else {
+            throw MiSessionRenewalError.invalidResponse
+        }
+        if let userId = reply["userId"]?.idString, userId != previous.userId {
+            throw MiSessionRenewalError.rejected
+        }
+        let code = Int(reply["code"]?.idString ?? "")
+        // A rejected serviceLogin may include a link to the password login page rather than a cloud exchange.
+        if code == 70016 || code == 87001 { throw MiSessionRenewalError.rejected }
+        guard let location = reply["location"]?.stringValue.flatMap(URL.init(string:)) else {
+            if reply["notificationUrl"]?.stringValue?.isEmpty == false
+                || reply["captchaUrl"]?.stringValue?.isEmpty == false {
+                throw MiSessionRenewalError.rejected
+            }
+            throw MiSessionRenewalError.invalidResponse
+        }
+        let token = try await fetchServiceToken(location: location, forRenewalOf: previous.userId)
+        let security = token.ssecurity ?? reply["ssecurity"]?.stringValue
+        guard let security, let key = Data(base64Encoded: security), !key.isEmpty,
+              token.value != previous.serviceToken,
+              token.expiresAt.map({ $0 > Date() }) ?? true else { throw MiSessionRenewalError.invalidResponse }
+
+        var session = MiSession(
+            userId: previous.userId,
+            cUserId: token.cUserId ?? reply["cUserId"]?.idString ?? previous.cUserId,
+            ssecurity: security,
+            serviceToken: token.value,
+            region: previous.region,
+            expiresAt: token.expiresAt
+        )
+        session.renewalToken = token.renewalToken ?? reply["passToken"]?.stringValue.flatMap(Self.validRenewalToken) ?? passToken
+        return session
+    }
+
+    private struct TokenExchange {
+        var value: String
+        var expiresAt: Date?
+        var renewalToken: String?
+        var cUserId: String?
+        var ssecurity: String?
+    }
+
+    private func fetchServiceToken(location: URL, forRenewalOf userId: String? = nil) async throws -> TokenExchange {
         var url = location
+        var renewalToken: String?
+        var cUserId: String?
+        var ssecurity: String?
         for _ in 0..<5 {
+            if userId != nil, !Self.isXiaomiHTTPSURL(url) { throw MiSessionRenewalError.invalidResponse }
             var req = URLRequest(url: url)
             req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
             let (_, http) = try await redirectlessTransport.send(req)
+            if let userId {
+                if [401, 403].contains(http.statusCode) { throw MiSessionRenewalError.rejected }
+                if let cookieUserId = Self.cookie(named: "userId", in: http, url: url)?.value, cookieUserId != userId {
+                    throw MiSessionRenewalError.rejected
+                }
+            }
+            if let cookie = Self.cookie(named: "passToken", in: http, url: url) {
+                renewalToken = Self.validRenewalToken(cookie.value) ?? renewalToken
+            }
+            cUserId = Self.cookie(named: "cUserId", in: http, url: url)?.value ?? cUserId
+            if let extensionPragma = http.value(forHTTPHeaderField: "Extension-Pragma") {
+                ssecurity = MiResponseText.parseJSON(Data(extensionPragma.utf8))?["ssecurity"]?.stringValue ?? ssecurity
+            }
             if let cookie = Self.serviceTokenCookie(in: http, url: url) {
-                return cookie
+                return TokenExchange(value: cookie.value, expiresAt: cookie.expiresAt, renewalToken: renewalToken,
+                                     cUserId: cUserId, ssecurity: ssecurity)
             }
             guard (300...399).contains(http.statusCode),
                   let next = http.value(forHTTPHeaderField: "Location").flatMap({ URL(string: $0, relativeTo: url) }) else {
@@ -195,13 +291,23 @@ public struct MiAccountLogin: Sendable {
         throw MiLoginError.missingServiceToken
     }
 
-    static func serviceTokenCookie(in response: HTTPURLResponse, url: URL, now: Date = Date()) -> (value: String, expiresAt: Date?)? {
+    private static func isXiaomiHTTPSURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https", let host = url.host?.lowercased(),
+              url.user == nil, url.password == nil, url.port == nil || url.port == 443 else { return false }
+        return host == "mi.com" || host.hasSuffix(".mi.com") || host == "xiaomi.com" || host.hasSuffix(".xiaomi.com")
+    }
+
+    private static func cookie(named name: String, in response: HTTPURLResponse, url: URL) -> HTTPCookie? {
         var fields: [String: String] = [:]
         for (k, v) in response.allHeaderFields {
             if let ks = k as? String, let vs = v as? String { fields[ks] = vs }
         }
-        guard let cookie = HTTPCookie.cookies(withResponseHeaderFields: fields, for: url)
-            .first(where: { $0.name == "serviceToken" && !$0.value.isEmpty }) else { return nil }
+        return HTTPCookie.cookies(withResponseHeaderFields: fields, for: url)
+            .first { $0.name == name && !$0.value.isEmpty }
+    }
+
+    static func serviceTokenCookie(in response: HTTPURLResponse, url: URL, now: Date = Date()) -> (value: String, expiresAt: Date?)? {
+        guard let cookie = cookie(named: "serviceToken", in: response, url: url) else { return nil }
         let expiry = parseSetCookieExpiry(named: cookie.name, in: response, now: now)
         return (cookie.value, expiry ?? cookie.expiresDate)
     }
@@ -272,8 +378,13 @@ public enum MiSessionStore {
     /// Test seam for non-`.standard` suites. ≤1.0.6 also wrote this key for `.standard`; startup migration moves
     /// that plaintext copy into the Keychain and deletes it (#16).
     public static let fallbackDefaultsKey = "mi_session_fallback_v1"
-    /// The field name `JSONEncoder` writes for the account-level token that must not be persisted (#27).
+    /// Legacy flat sessions may contain an account token. They still migrate without it (#27).
     private static let passTokenField = Data("\"passToken\"".utf8)
+
+    private struct KeychainSession: Codable {
+        var serviceSession: MiSession
+        let renewalToken: String
+    }
 
     public static func load(defaults: UserDefaults = .standard) -> MiSession? {
         try? loadChecked(defaults: defaults)
@@ -291,7 +402,14 @@ public enum MiSessionStore {
             case .unavailable: throw CredentialStoreError.unavailable
             }
         }
-        guard let session = try? JSONDecoder().decode(MiSession.self, from: data) else {
+        let decoder = JSONDecoder()
+        if defaults === UserDefaults.standard || vault != nil,
+           let stored = try? decoder.decode(KeychainSession.self, from: data) {
+            var session = stored.serviceSession
+            session.renewalToken = MiAccountLogin.validRenewalToken(stored.renewalToken)
+            return session
+        }
+        guard let session = try? decoder.decode(MiSession.self, from: data) else {
             throw CredentialStoreError.invalidData
         }
         // A session saved by ≤1.0.6 still carries `passToken`; rewrite it without (#27, ADR-0004).
@@ -303,7 +421,14 @@ public enum MiSessionStore {
 
     @discardableResult
     public static func save(_ session: MiSession, defaults: UserDefaults = .standard, vault: CredentialVault? = nil) -> Bool {
-        guard let data = try? JSONEncoder().encode(session) else { return false }
+        let encoder = JSONEncoder()
+        let data: Data?
+        if let token = session.renewalToken, defaults === UserDefaults.standard || vault != nil {
+            data = try? encoder.encode(KeychainSession(serviceSession: session, renewalToken: token))
+        } else {
+            data = try? encoder.encode(session)
+        }
+        guard let data else { return false }
         return store(data, defaults: defaults, vault: vault)
     }
 
@@ -323,7 +448,6 @@ public enum MiSessionStore {
         return try? JSONEncoder().encode(session)
     }
 
-    /// `data` is already re-encoded through `MiSession`, so no `passToken` reaches the store.
     @discardableResult
     private static func store(_ data: Data, defaults: UserDefaults, vault: CredentialVault? = nil) -> Bool {
         guard defaults === UserDefaults.standard || vault != nil else {

@@ -159,7 +159,8 @@ def load_config(path):
     cloud = None
     if "cloud" in raw:
         settings = raw["cloud"]
-        cloud = Cloud(settings["region"], config_relative(path, settings["session_file"]))
+        session_file = settings.get("session_file", "cloud-session.json")
+        cloud = Cloud(settings["region"], config_relative(path, session_file), app_session_dir=path.parent)
     devices = []
     aids = set()
     for entry in raw.get("devices", []):

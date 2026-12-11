@@ -250,6 +250,36 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
         finally:
             transport.close()
 
+    def test_app_cloud_session_replaces_live_credentials_without_using_legacy_after_logout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            legacy = path / "cloud-session.json"
+            shared = path / "app-cloud-session.json"
+            security = base64.b64encode(b"s" * 16).decode()
+            credentials = {"userId": "123", "serviceToken": "old", "ssecurity": security, "region": "cn"}
+            legacy.write_text(json.dumps(credentials))
+            cloud = Cloud("cn", legacy, app_session_dir=path)
+            self.assertEqual(cloud._credentials()[1], "old")
+
+            shared.write_text(json.dumps({**credentials, "serviceToken": "current"}))
+            shared.chmod(0o600)
+            self.assertEqual(cloud._credentials()[1], "current")
+            shared.write_text(json.dumps({**credentials, "serviceToken": "renewed"}))
+            self.assertEqual(cloud._credentials()[1], "renewed")
+
+            shared.write_text(json.dumps({**credentials, "expiresAt": 1}))
+            with self.assertRaisesRegex(DeviceError, "授权已过期"):
+                cloud._credentials()
+            shared.write_text(json.dumps({**credentials, "region": "sg"}))
+            with self.assertRaisesRegex(DeviceError, "区服不一致"):
+                cloud._credentials()
+            shared.write_text(json.dumps({"region": "cn"}))
+            with self.assertRaisesRegex(DeviceError, "重新扫码"):
+                cloud._credentials()
+            shared.chmod(0o644)
+            with self.assertRaisesRegex(DeviceError, "权限无效"):
+                cloud._credentials()
+
     async def test_cloud_signed_read_and_write_with_qr_session_format(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "micloud.json"

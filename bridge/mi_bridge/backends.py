@@ -9,14 +9,12 @@ from dataclasses import dataclass
 import requests
 from micloud import miutils
 
+from .errors import DeviceError
+from .shared_session import read_app_session
 from vendor.mini_miio import AsyncMiIO
 
 LOG = logging.getLogger(__name__)
 REGIONS = {"cn", "de", "i2", "ru", "sg", "tw", "us"}
-
-
-class DeviceError(Exception):
-    """A device or cloud service did not perform the requested operation."""
 
 
 @dataclass(frozen=True)
@@ -98,16 +96,22 @@ class LanDevice:
 class Cloud:
     """Read an existing Xiaomi session and sign requests to the configured region."""
 
-    def __init__(self, region, session_path):
+    def __init__(self, region, session_path, app_session_dir=None):
         if region not in REGIONS:
             raise ValueError("cloud.region 必须是 " + ", ".join(sorted(REGIONS)))
         self.url = "https://" + ("" if region == "cn" else f"{region}.") + "api.io.mi.com/app/"
+        self.region = region
         self.session_path = session_path
+        self.app_session_dir = app_session_dir
         self.lock = asyncio.Lock()
 
     def _credentials(self):
         try:
-            document = json.loads(self.session_path.read_text(encoding="utf-8"))
+            document = None
+            if self.app_session_dir is not None:
+                document = read_app_session(self.app_session_dir, self.region)
+            if document is None:
+                document = json.loads(self.session_path.read_text(encoding="utf-8"))
             if not isinstance(document, dict):
                 raise ValueError()
             credentials = document.get("data", document)

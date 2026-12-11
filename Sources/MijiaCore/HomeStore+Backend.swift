@@ -19,6 +19,7 @@ extension HomeStore {
     }
 
     public func startListening() {
+        cancelMiSessionRenewal()
         hasReceivedInitialSnapshot = false
         connectionStatus = .connecting
         connectionIssue = nil
@@ -85,8 +86,11 @@ extension HomeStore {
     private func handleProviderEvent(_ event: HomeProviderEvent) {
         switch event {
         case .connectionIssue(let issue):
+            if issue?.recovery == .rescan, beginMiSessionRenewal() { return }
             connectionIssue = issue
         case .statusChanged(let status):
+            if case .disconnected = status, let issue = connectionIssue,
+               issue.recovery == .renewingSession || issue.recovery == .retryRenewal { return }
             if connectionStatus != status { connectionStatus = status }
             if case .connected = status {
                 connectionIssue = nil
@@ -321,10 +325,7 @@ extension HomeStore {
     public func completeMiLogin(_ session: MiSession) {
         isShowingMiRescan = false
         invalidateUndoContext()
-        let saved = MiSessionStore.save(session, defaults: userDefaults, vault: credentialVault)
-        pendingMiSession = saved ? nil : session
-        activeMiSession = session
-        credentialIssue = saved ? nil : Self.unsavedCredentialIssue
+        let saved = saveActiveMiSession(session)
         if miSessionScopeIdentifier != session.historyScopeIdentifier {
             devices = []
             rooms = []
@@ -352,10 +353,20 @@ extension HomeStore {
     }
 
     public func logoutMiAccount() {
+        if !isTestEnvironment {
+            do {
+                try MiBridgeSessionShare.installed.synchronize(with: nil)
+            } catch {
+                showToast(error.localizedDescription, isError: true)
+                return
+            }
+        }
         guard MiSessionStore.clear(defaults: userDefaults, vault: credentialVault) else {
+            if pendingMiSession == nil { syncMiBridgeSession(activeMiSession) }
             showToast(L10n.tr("无法从钥匙串移除登录信息，请重试退出登录。", "Could not remove saved credentials. Retry signing out."), isError: true)
             return
         }
+        miBridgeSessionShareError = nil
         activeMiSession = nil
         isShowingMiRescan = false
         pendingMiSession = nil
@@ -487,6 +498,11 @@ extension HomeStore {
     }
 
     public func refreshNow() {
+        if connectionIssue?.recovery == .renewingSession { return }
+        if connectionIssue?.recovery == .retryRenewal {
+            miSessionRenewalRetryDelay?.cancel()
+            return
+        }
         Task {
             await provider.refreshNow()
         }

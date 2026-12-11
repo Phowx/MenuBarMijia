@@ -12,13 +12,19 @@ MenuBarMijia 的 Python HomeKit 后台。支持灯具、继电器、插座、温
 python3 scripts/install_macos.py --upgrade
 ```
 
-首次安装时，在仓库外的私有目录准备 `config.toml`、`cloud-session.json` 和 `tokens.env`。米家会话获取与设备配置见下方说明。`tokens.env` 每行写一个 `变量名=设备 token`。仅使用米家云时，该文件可为空。将示例 IPv4 换成 Mac 的局域网地址。
+首次安装时，在仓库外的私有目录准备 `config.toml` 和 `tokens.env`。`tokens.env` 每行写一个 `变量名=设备 token`。仅使用米家云时，该文件可为空。若桥接使用自己的米家授权，可另行提供 `cloud-session.json`。将示例 IPv4 换成 Mac 的局域网地址。
 
 ```bash
 python3 scripts/install_macos.py /path/to/device-config --address 192.0.2.20
 ```
 
 登录 macOS 后 launchd 启动桥接后台。配置和配对状态位于 `~/Library/Application Support/MiHomeKitBridge/`；日志位于 `~/Library/Logs/MiHomeKitBridge/`。在 **MenuBarMijia → 设置 → 桥接** 中查看日志、发现米家设备、编辑配件映射，以及显示当前桥的二维码。用 iPhone 或 iPad 的「家庭」添加配件。跨机器搬迁时请保留原桥的状态目录和各配件的 `aid`。
+
+### 使用 MenuBarMijia 的米家授权
+
+在 MenuBarMijia 的连接设置中扫码登录米家。确认登录区服与桥接 `config.toml` 的 `[cloud].region` 一致，再到「设置 → 桥接 → 运行与日志」点「使用主程序授权」。主程序自动续期或重新扫码后，后台会在下一次云请求时使用新会话。退出主程序后，桥仍可使用已同步且有效的会话。
+
+主程序的会话保存在钥匙串。开启共享后，主程序把桥需要的服务凭据另存到安装目录权限为 `600` 的 `app-cloud-session.json`。退出米家账号会清除其中的服务凭据。切换账号或区服后，需要再次确认共享。
 
 ## 模拟测试
 
@@ -33,7 +39,7 @@ python -m mi_bridge -c config.mock.toml run
 
 也可直接运行 `python -m unittest discover -s tests -v`，测试使用模拟设备和临时目录。
 
-## 第一次实机验证：蓝牙灯
+## 用独立米家授权验证蓝牙灯
 
 1. 从 `config.devices.example.toml` 复制出 `config.local.toml`。填写米家 App 使用的区服。先保留范例里的设备为注释状态。
 2. 用自己的小米账号获取扫码会话。这一步借用 Homebridge Miot 的 CLI，需要 Node.js 22 或 24。桥本身由 Python 运行。

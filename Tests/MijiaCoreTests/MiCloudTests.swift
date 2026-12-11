@@ -103,6 +103,7 @@ struct MiAccountLoginTests {
         #expect(scan.userId == "1234567890")
         #expect(scan.ssecurity == "c3NlYw==")
         #expect(scan.cUserId == "cu-1")
+        #expect(scan.renewalToken == "pt")
         #expect(scan.location.absoluteString == "https://sts.api.io.mi.com/sts?d=1")
         #expect(MiSession(userId: scan.userId, cUserId: "", ssecurity: "", serviceToken: "").maskedUserId == "12****90")
     }
@@ -135,7 +136,53 @@ struct MiAccountLoginTests {
         let expiry = try #require(session.expiresAt)
         #expect(expiry >= start.addingTimeInterval(7200))
         #expect(expiry <= Date().addingTimeInterval(7200))
-        #expect(try JSONDecoder().decode(MiSession.self, from: JSONEncoder().encode(session)) == session)
+        #expect(session.renewalToken == "p")
+        var serviceSession = session
+        serviceSession.renewalToken = nil
+        #expect(try JSONDecoder().decode(MiSession.self, from: JSONEncoder().encode(session)) == serviceSession)
+    }
+
+    @Test("Renewal exchanges only the account token and updates service credentials")
+    func renewalExchange() async throws {
+        let transport = ScriptedTransport { request in
+            let url = try #require(request.url)
+            if url.host == "account.xiaomi.com" {
+                #expect(url.path == "/pass/serviceLogin")
+                #expect(request.value(forHTTPHeaderField: "Cookie") == "userId=42; passToken=original-account-token")
+                return (200, [:], #"&&&START&&&{"code":0,"userId":"42","cUserId":"next-c","ssecurity":"bmV3LWtleQ==","passToken":"rotated-account-token","notificationUrl":"https://account.xiaomi.com/verify","location":"https://sts.api.io.mi.com/sts?ticket=fixture"}"#)
+            }
+            #expect(url.host == "sts.api.io.mi.com")
+            #expect(request.value(forHTTPHeaderField: "Cookie") == nil)
+            return (200, ["Set-Cookie": "serviceToken=new-service; Max-Age=7200; Path=/"], "ok")
+        }
+        let login = MiAccountLogin(redirectlessTransport: transport)
+        var expired = MiSession(userId: "42", cUserId: "c", ssecurity: "c2VjcmV0", serviceToken: "expired-service", region: "sg", expiresAt: .distantPast)
+        expired.renewalToken = "original-account-token"
+        let renewed = try await login.renew(expired)
+        #expect(renewed.region == "sg")
+        #expect(renewed.userId == "42")
+        #expect(renewed.cUserId == "next-c")
+        #expect(renewed.ssecurity == "bmV3LWtleQ==")
+        #expect(renewed.serviceToken == "new-service")
+        #expect(renewed.renewalToken == "rotated-account-token")
+        #expect(try #require(renewed.expiresAt) > Date())
+    }
+
+    @Test("Renewal distinguishes Xiaomi rejection, service errors, and untrusted exchange hosts")
+    func renewalErrorClassification() async throws {
+        var session = MiSession(userId: "42", cUserId: "c", ssecurity: "c2VjcmV0", serviceToken: "old")
+        session.renewalToken = "fixture"
+        let rejected = MiAccountLogin(redirectlessTransport: ScriptedTransport { _ in (401, [:], "") })
+        await #expect(throws: MiSessionRenewalError.rejected) { try await rejected.renew(session) }
+        let unavailable = MiAccountLogin(redirectlessTransport: ScriptedTransport { _ in (503, [:], "") })
+        await #expect(throws: MiSessionRenewalError.invalidResponse) { try await unavailable.renew(session) }
+
+        let redirects = ScriptedTransport { _ in
+            return (200, [:], #"{"code":0,"location":"https://account.xiaomi.com.example.test/sts"}"#)
+        }
+        let unsafeLocation = MiAccountLogin(redirectlessTransport: redirects)
+        await #expect(throws: MiSessionRenewalError.invalidResponse) { try await unsafeLocation.renew(session) }
+        #expect(redirects.requests.count == 1)
     }
 
     @Test("Expiry metadata belongs to the service token and Max-Age takes precedence")

@@ -21,6 +21,8 @@ public struct ConnectionIssue: Equatable, Sendable {
         case signIn
         case rescan
         case retryCredentials
+        case renewingSession
+        case retryRenewal
 
         public var requiresSignIn: Bool { self == .signIn || self == .rescan }
     }

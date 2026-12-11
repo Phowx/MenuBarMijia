@@ -142,11 +142,14 @@ enum HomeKitBridgeAgent {
 }
 
 struct HomeKitBridgeSettings: View {
+    let store: HomeStore
     @State private var section: BridgeManagementSection = .service
     @State private var snapshot = HomeKitBridgeAgent.Snapshot(state: .checking, log: nil)
     @State private var busy = false
     @State private var refreshing = false
     @State private var error: String?
+    @State private var sharesSession = false
+    @State private var shareError: String?
 
     var body: some View {
         VStack {
@@ -166,6 +169,7 @@ struct HomeKitBridgeSettings: View {
             }
         }
         .task {
+            sharesSession = store.sharesMiSessionWithBridge
             while !Task.isCancelled {
                 await refresh()
                 try? await Task.sleep(for: .seconds(3))
@@ -197,6 +201,27 @@ struct HomeKitBridgeSettings: View {
                         Text(error).foregroundStyle(.red).textSelection(.enabled)
                     }
                 }
+                SettingsSection(title: L10n.tr("米家授权", "Xiaomi Home Sign-in")) {
+                    Text(sharesSession
+                        ? L10n.tr("主程序重新扫码后，桥接会自动使用新授权。", "The bridge uses the new sign-in after you scan again in MenuBarMijia.")
+                        : L10n.tr("让桥接使用主程序当前的米家授权。", "Use MenuBarMijia’s current Xiaomi Home sign-in for the bridge."))
+                        .foregroundStyle(.secondary)
+                    HStack {
+                        Button(sharesSession ? L10n.tr("同步当前授权", "Sync Current Sign-in") : L10n.tr("使用主程序授权", "Use MenuBarMijia Sign-in")) {
+                            shareSession(true)
+                        }
+                        .disabled(!store.canShareMiSessionWithBridge)
+                        if sharesSession {
+                            Button(L10n.tr("停止共享", "Stop Sharing")) { shareSession(false) }
+                        }
+                    }
+                    if let message = shareError ?? store.miBridgeSessionShareError {
+                        Text(message).foregroundStyle(.red)
+                    } else if !store.canShareMiSessionWithBridge {
+                        Text(L10n.tr("请先安装或升级桥接后台。", "Install or upgrade the bridge runtime first."))
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 SettingsSection(title: L10n.tr("桥接日志", "Bridge Log")) {
                     if let log = snapshot.log, !log.isEmpty {
                         ScrollView([.horizontal, .vertical]) {
@@ -216,6 +241,16 @@ struct HomeKitBridgeSettings: View {
             }
             .padding(.horizontal, 30)
             .padding(.bottom, 16)
+        }
+    }
+
+    private func shareSession(_ enabled: Bool) {
+        do {
+            try store.setMiSessionSharingWithBridge(enabled)
+            sharesSession = enabled
+            shareError = nil
+        } catch {
+            shareError = error.localizedDescription
         }
     }
 
