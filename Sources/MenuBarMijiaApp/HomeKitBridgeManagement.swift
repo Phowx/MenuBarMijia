@@ -25,7 +25,13 @@ private enum BridgeRuntime {
         let backend: String
         let did: String
         let source: String
+        let command_value: Int?
         var id: Int { aid }
+
+        var switchLabel: String {
+            let command = command_value.map { " · \(L10n.tr("指令", "Command")) \($0)" } ?? ""
+            return "#\(aid) · \(name)\(command)"
+        }
     }
 
     struct Catalog: Decodable, Sendable {
@@ -61,6 +67,16 @@ private enum BridgeRuntime {
         let aid: Int?
         let source: String
         let revision: String
+    }
+
+    struct Merge: Encodable, Sendable {
+        struct Pair: Encodable, Sendable {
+            let on_aid: Int
+            let off_aid: Int
+            let name: String
+        }
+        let revision: String
+        let pairs: [Pair]
     }
 
     struct ProbeProperty: Decodable, Sendable {
@@ -105,6 +121,15 @@ private enum BridgeRuntime {
     static func save(_ edit: Edit) throws -> Bool {
         let result: SaveResult = try request("save", input: JSONEncoder().encode(edit))
         return result.changed
+    }
+
+    static func merge(_ edit: Merge) throws -> Bool {
+        let result: SaveResult = try request("merge-switches", input: JSONEncoder().encode(edit))
+        return result.changed
+    }
+
+    static func restartIfLoaded() throws {
+        if HomeKitBridgeAgent.snapshot().state.isLoaded { try HomeKitBridgeAgent.perform(.restart) }
     }
 
     private static func request<Result: Decodable>(_ action: String, input: Data? = nil) throws -> Result {
@@ -160,6 +185,7 @@ struct HomeKitBridgeManagement: View {
     @State private var discovered: [BridgeRuntime.Device] = []
     @State private var pairing: BridgeRuntime.Pairing?
     @State private var draft: BridgeRuntime.Draft?
+    @State private var showingMerge = false
     @State private var search = ""
     @State private var busy = false
     @State private var error: String?
@@ -202,6 +228,15 @@ struct HomeKitBridgeManagement: View {
                     Task { await reload() }
                 } else {
                     section = .mappings
+                }
+            }
+        }
+        .sheet(isPresented: $showingMerge) {
+            if let catalog {
+                SwitchMergeEditor(catalog: catalog) { message in
+                    showingMerge = false
+                    error = message
+                    Task { await reload() }
                 }
             }
         }
@@ -249,6 +284,10 @@ struct HomeKitBridgeManagement: View {
                 Button(L10n.tr("刷新列表", "Refresh List")) { Task { await reload() } }.disabled(busy)
             }
             TextField(L10n.tr("按名称或编号搜索", "Search by name or ID"), text: $search)
+            if (catalog?.mappings.filter { $0.kind == "momentary_switch" }.count ?? 0) >= 2 {
+                Button(L10n.tr("组合点按开关", "Combine Momentary Switches")) { showingMerge = true }
+                    .disabled(busy)
+            }
             if busy { ProgressView().controlSize(.small) }
             ForEach((catalog?.mappings ?? []).filter { matches($0.name, String($0.aid)) }) { mapping in
                 HStack {
@@ -363,6 +402,72 @@ struct HomeKitBridgeManagement: View {
     }
 }
 
+private struct SwitchMergeEditor: View {
+    let catalog: BridgeRuntime.Catalog
+    let onSaved: (String?) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var onID = 0
+    @State private var offID = 0
+    @State private var name = ""
+    @State private var busy = false
+    @State private var failure: String?
+
+    private var switches: [BridgeRuntime.Mapping] { catalog.mappings.filter { $0.kind == "momentary_switch" } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DesignTokens.Settings.rowSpacing) {
+            Text(L10n.tr("组合点按开关", "Combine Momentary Switches"))
+                .font(.system(size: DesignTokens.TypeSize.title, weight: .semibold))
+            TextField(L10n.tr("组合开关名称", "Combined Switch Name"), text: $name)
+            picker(L10n.tr("打开时触发", "On Command"), selection: $onID, candidates: switches.filter { $0.aid != offID })
+            picker(L10n.tr("关闭时触发", "Off Command"), selection: $offID, candidates: switches.filter { $0.aid != onID })
+            Text(L10n.tr("保留打开通道的配件编号，关闭通道的旧配件将从 Apple「家庭」移除。引用旧配件的场景或自动化可能需要调整。开关显示上次接受的指令。",
+                         "The On accessory keeps its ID. The old Off accessory is removed from Apple Home, so scenes and automations that reference it may need changes. The switch shows the last accepted command."))
+                .foregroundStyle(.secondary)
+            if let failure { Text(failure).foregroundStyle(.red) }
+            HStack {
+                if busy { ProgressView().controlSize(.small) }
+                Spacer()
+                Button(L10n.tr("取消", "Cancel")) { dismiss() }
+                Button(L10n.tr("合并配件", "Combine Accessories"), action: save)
+                    .disabled(onID == 0 || offID == 0 || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(24)
+        .frame(width: 520)
+        .disabled(busy)
+        .interactiveDismissDisabled(busy)
+    }
+
+    private func picker(_ title: String, selection: Binding<Int>, candidates: [BridgeRuntime.Mapping]) -> some View {
+        Picker(title, selection: selection) {
+            Text(L10n.tr("请选择配件", "Select an Accessory")).tag(0)
+            ForEach(candidates) { Text($0.switchLabel).tag($0.aid) }
+        }
+    }
+
+    private func save() {
+        busy = true
+        failure = nil
+        let edit = BridgeRuntime.Merge(revision: catalog.revision, pairs: [.init(on_aid: onID, off_aid: offID, name: name)])
+        Task {
+            defer { busy = false }
+            do {
+                let changed = try await Task.detached { try BridgeRuntime.merge(edit) }.value
+                do {
+                    if changed { try await Task.detached { try BridgeRuntime.restartIfLoaded() }.value }
+                    onSaved(nil)
+                } catch {
+                    onSaved(L10n.tr("配件已合并，重启失败。", "Accessories were combined, but restart failed.")
+                            + " " + error.localizedDescription)
+                }
+            } catch {
+                failure = error.localizedDescription
+            }
+        }
+    }
+}
+
 private struct MappingEditor: View {
     let draft: BridgeRuntime.Draft
     let onSaved: (String?) -> Void
@@ -424,11 +529,7 @@ private struct MappingEditor: View {
                     let changed = try await Task.detached { try BridgeRuntime.save(edit) }.value
                     do {
                         if changed {
-                            try await Task.detached {
-                                if HomeKitBridgeAgent.snapshot().state.isLoaded {
-                                    try HomeKitBridgeAgent.perform(.restart)
-                                }
-                            }.value
+                            try await Task.detached { try BridgeRuntime.restartIfLoaded() }.value
                         }
                         onSaved(nil)
                     } catch {

@@ -5,7 +5,7 @@ from pathlib import Path
 
 from mi_bridge.__main__ import make_driver
 from mi_bridge.config import load_config
-from mi_bridge.management import catalog, configure_pairing, draft_mapping, pairing_info, save_mapping
+from mi_bridge.management import catalog, configure_pairing, draft_mapping, merge_switch_mappings, pairing_info, save_mapping
 
 
 class MappingTest(unittest.TestCase):
@@ -59,6 +59,41 @@ properties = { on = [2, 1] }
         with self.assertRaisesRegex(ValueError, "其他操作"):
             save_mapping(self.path, {"revision": "stale", "source": source})
         self.assertEqual(self.path.read_bytes(), self.original)
+
+    def test_merge_two_pairs_preserves_the_open_ids_and_reserves_removed_ids(self):
+        config = self.original.decode()
+        for aid, command in ((25, 11), (26, 12), (27, 13), (28, 14)):
+            config += f'''
+[[devices]]
+aid = {aid}
+name = "Button {command}"
+kind = "momentary_switch"
+backend = "cloud"
+did = "remote"
+properties = {{ command = [3, 12], status = [2, 2] }}
+command_value = {command}
+'''
+        self.path.write_text(config)
+        before = catalog(self.path)
+        pairs = [{"on_aid": 25, "off_aid": 26, "name": "主卧窗帘"},
+                 {"on_aid": 27, "off_aid": 28, "name": "客厅窗帘"}]
+        with self.assertRaises(ValueError):
+            merge_switch_mappings(self.path, {"revision": before["revision"],
+                                             "pairs": [pairs[0], {**pairs[1], "off_aid": 6}]})
+        self.assertEqual(self.path.read_text(), config)
+        merge_switch_mappings(self.path, {"revision": before["revision"], "pairs": pairs})
+        self.assertEqual(self.path.with_suffix(".previous.toml").read_text(), config)
+        after = catalog(self.path)
+        self.assertEqual(after["mappings"][0], before["mappings"][0])
+        self.assertEqual([(d.aid, d.name, d.command_values) for d in load_config(self.path).devices[1:]], [
+            (25, "主卧窗帘", {"on": 11, "off": 12}), (27, "客厅窗帘", {"on": 13, "off": 14}),
+        ])
+        source = before["mappings"][2]["source"].replace("aid = 26\n", "")
+        with self.assertRaisesRegex(ValueError, "相同"):
+            save_mapping(self.path, {"revision": after["revision"], "source": source})
+        source = source.replace("command_value = 12", "command_value = 15")
+        save_mapping(self.path, {"revision": after["revision"], "source": source})
+        self.assertEqual(catalog(self.path)["mappings"][-1]["aid"], 29)
 
 
 class PairingTest(unittest.IsolatedAsyncioTestCase):

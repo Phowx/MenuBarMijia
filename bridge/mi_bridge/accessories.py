@@ -1,6 +1,7 @@
 """Map confirmed MIoT values to HomeKit services."""
 
 import asyncio
+import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -11,11 +12,14 @@ from pyhap.const import (
     CATEGORY_LIGHTBULB, CATEGORY_OUTLET, CATEGORY_SENSOR, CATEGORY_SWITCH, CATEGORY_THERMOSTAT,
 )
 
-from .backends import DeviceError
+from .backends import CloudDevice, DeviceError
+from .management import write_private
 
 LOG = logging.getLogger(__name__)
 HAP_MODES = {"off": 0, "heat": 1, "cool": 2, "auto": 3}
 HAP_ACTIVITY = {"idle": 0, "heat": 1, "cool": 2}
+# A cloud write can be acknowledged before its state becomes visible to reads.
+POWER_READBACK_DELAYS = (0, .3, .6, 1, 1.5, 2)
 
 
 @dataclass
@@ -94,16 +98,19 @@ def sensor_bindings(spec):
     return bindings
 
 
-def momentary_switch_bindings(spec):
+def remote_switch_bindings(spec, last_on=lambda: False):
     command, status = spec.properties["command"], spec.properties["status"]
 
     def read(state):
         if status not in state:
             raise KeyError(status)
-        return False
+        return last_on()
 
     def write(value):
-        return {command: spec.command_value} if bool_value(value) else {}
+        on = bool_value(value)
+        if spec.kind == "paired_switch":
+            return {command: spec.command_values["on" if on else "off"]}
+        return {command: spec.command_value} if on else {}
 
     return [Binding("On", read, write)]
 
@@ -147,7 +154,7 @@ def climate_bindings(spec):
 
 
 class MiotAccessory(Accessory):
-    def __init__(self, driver, spec):
+    def __init__(self, driver, spec, state_dir=None):
         self.spec = spec
         self.backend = spec.backend
         self.lock = asyncio.Lock()
@@ -155,13 +162,19 @@ class MiotAccessory(Accessory):
         self.missing = set()
         self.last_error = None
         self.pending = set()
+        self.command_state_path = (
+            state_dir / f"paired-switch-{spec.aid}.json"
+            if state_dir is not None and spec.kind == "paired_switch" else None
+        )
+        self.last_command_on = self._load_command_state()
         super().__init__(driver, spec.name, aid=spec.aid)
         service_name, category, build = {
             "light": ("Lightbulb", CATEGORY_LIGHTBULB, lamp_bindings),
             "switch": ("Switch", CATEGORY_SWITCH, lamp_bindings),
             "outlet": ("Outlet", CATEGORY_OUTLET, outlet_bindings),
             "temperature_humidity": ("TemperatureSensor", CATEGORY_SENSOR, sensor_bindings),
-            "momentary_switch": ("Switch", CATEGORY_SWITCH, momentary_switch_bindings),
+            "momentary_switch": ("Switch", CATEGORY_SWITCH, remote_switch_bindings),
+            "paired_switch": ("Switch", CATEGORY_SWITCH, partial(remote_switch_bindings, last_on=lambda: self.last_command_on)),
             "climate": ("Thermostat", CATEGORY_THERMOSTAT, climate_bindings),
         }[spec.kind]
         self.category = category
@@ -178,12 +191,32 @@ class MiotAccessory(Accessory):
                 services[target_service] = self.add_preload_service(target_service)
             char = services[target_service].configure_char(binding.name, **(binding.options or {}))
             self.characteristics[binding.name] = char
+            if spec.kind == "paired_switch":
+                char.set_value(self.last_command_on, should_notify=False)
             if binding.write:
                 char.setter_callback = partial(self.queue_write, binding)
 
     @property
     def available(self):
         return bool(self.confirmed) and self.last_error is None
+
+    def _load_command_state(self):
+        if self.command_state_path is None:
+            return False
+        try:
+            data = json.loads(self.command_state_path.read_bytes())
+            return isinstance(data, dict) and data.get("key") == self.spec.command_state_key and data.get("on") is True
+        except (OSError, ValueError):
+            return False
+
+    def _save_command_state(self):
+        if self.command_state_path is not None:
+            try:
+                write_private(self.command_state_path, json.dumps({
+                    "key": self.spec.command_state_key, "on": self.last_command_on,
+                }).encode())
+            except OSError:
+                LOG.warning("%s：无法保存上次接受的开关指令", self.display_name)
 
     def queue_write(self, binding, value):
         char = self.characteristics[binding.name]
@@ -206,21 +239,33 @@ class MiotAccessory(Accessory):
         task.add_done_callback(self.pending.discard)
 
     async def refresh(self):
+        if self.spec.kind == "paired_switch":
+            # These polls only read reachability, so a queued poll need not hold up commands.
+            await self._refresh_state()
+            return
         async with self.lock:
-            await self._refresh_locked()
+            await self._refresh_state()
 
-    async def _refresh_locked(self):
+    async def _refresh_state(self):
+        values = await self._read_state(self.backend.read)
+        if values is not None:
+            self._publish_state(values)
+
+    async def _read_state(self, read):
         try:
-            values = await self.backend.read(self.spec.readable_properties.values())
+            values = await read(self.spec.readable_properties.values())
         except DeviceError as exc:
             status = str(exc)
             if status != self.last_error:
                 LOG.warning("%s：%s", self.display_name, status)
             self.last_error = status
-            return
+            return None
         if self.last_error is not None:
             LOG.info("%s 恢复读取", self.display_name)
         self.last_error = None
+        return values
+
+    def _publish_state(self, values, *, confirm_power=False):
         for binding in self.bindings:
             try:
                 value = binding.read(values)
@@ -229,19 +274,57 @@ class MiotAccessory(Accessory):
                 continue
             self.missing.discard(binding.name)
             self.confirmed[binding.name] = value
-            self.characteristics[binding.name].set_value(value)
+            if self.spec.kind == "paired_switch" and self.pending:
+                continue
+            if confirm_power and binding.name == "On":
+                self._publish_on(value)
+            else:
+                self.characteristics[binding.name].set_value(value)
+
+    def _publish_on(self, value):
+        characteristic = self.characteristics["On"]
+        characteristic.set_value(value, should_notify=False)
+        self.publish(value, characteristic, immediate=True)
+
+    async def _confirm_power(self, prop, requested):
+        for delay in POWER_READBACK_DELAYS:
+            if delay:
+                await asyncio.sleep(delay)
+            values = await self._read_state(self.backend.read_after_write)
+            value = values.get(prop) if values is not None else None
+            if type(value) in (int, bool) and value == requested:
+                break
+        # If the device never returned the requested value, publish the final usable reading.
+        if values is not None:
+            self._publish_state(values, confirm_power=True)
+        if (values is None or "On" in self.missing) and "On" in self.confirmed:
+            self._publish_on(self.confirmed["On"])
 
     async def write(self, name, changes):
         async with self.lock:
             try:
                 await self.backend.write(changes)
-                if self.spec.kind == "momentary_switch":
+                if self.spec.kind == "paired_switch":
+                    self.last_command_on = changes[self.spec.properties["command"]] == self.spec.command_values["on"]
+                    self.confirmed[name] = self.last_command_on
+                    self._save_command_state()
+                if self.spec.kind in ("momentary_switch", "paired_switch"):
                     LOG.info("%s：MIoT 已接收指令", self.display_name)
             except DeviceError as exc:
                 LOG.warning("%s 写入失败：%s", self.display_name, exc)
+            else:
+                power = self.spec.properties.get("on")
+                if name == "On" and power in changes and isinstance(self.backend, CloudDevice):
+                    await self._confirm_power(power, changes[power])
+                    return
+            if self.spec.kind == "paired_switch":
+                # The status property indicates reachability, not the last remote command.
+                # Send the accepted state (or roll it back on rejection) to the writing client too.
+                self._publish_on(self.last_command_on)
+                return
             # A HAP callback only queues a write. Use the actual readback to
             # confirm it and to undo optimistic values on failures.
-            await self._refresh_locked()
+            await self._refresh_state()
             if name in self.confirmed and (self.last_error or name in self.missing):
                 self.characteristics[name].set_value(self.confirmed[name])
 
