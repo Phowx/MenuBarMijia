@@ -124,6 +124,104 @@ struct CloudRecoveryTests {
         #expect(store.miSessionExpiryState() == .expired)
     }
 
+    @Test("An expired service session renews, verifies and saves its replacement", arguments: [true, false])
+    func renewExpiredMiSession(dated: Bool) async throws {
+        var expired = session
+        expired.renewalToken = "account-fixture"
+        if dated { expired.expiresAt = .distantPast }
+        var replacement = expired
+        replacement.serviceToken = "replacement-service"
+        replacement.expiresAt = nil
+        let previous = expired
+        let renewed = replacement
+        let existingAPI = RecoveryAPI()
+        await existingAPI.fail(.devices, with: .sessionExpired)
+        let renewedAPI = RecoveryAPI()
+        let vault = CredentialVault(storage: MemoryVaultStorage().storage)
+        let suite = "test.cloud-auto-renewal.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(HomeBackend.xiaomiCloud.rawValue, forKey: "home_backend")
+        #expect(MiSessionStore.save(previous, defaults: defaults, vault: vault))
+
+        let store = HomeStore(defaultsSuiteName: suite, credentialVault: vault, cloudAPIFactory: { received in
+            received.serviceToken == renewed.serviceToken ? renewedAPI : existingAPI
+        })
+        store.renewMiSession = { session in
+            #expect(session == previous)
+            return renewed
+        }
+        defer { store.cancelMiSessionRenewal(); store.eventTask?.cancel(); store.shutdownCurrentProvider() }
+        #expect(await wait { store.connectionStatus.isConnected })
+        #expect(try MiSessionStore.loadChecked(defaults: defaults, vault: vault) == renewed)
+        #expect(store.connectionIssue == nil)
+        #expect(await existingAPI.discoveryCalls == (dated ? 0 : 1))
+        #expect(await renewedAPI.discoveryCalls >= 2)
+    }
+
+    @Test("A transient renewal failure offers retry and Xiaomi rejection offers QR recovery")
+    func distinguishesRenewalFailures() async throws {
+        var expired = session
+        expired.expiresAt = .distantPast
+        expired.renewalToken = "account-fixture"
+        let vault = CredentialVault(storage: MemoryVaultStorage().storage)
+        let suite = "test.cloud-renewal-failures.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(HomeBackend.xiaomiCloud.rawValue, forKey: "home_backend")
+        #expect(MiSessionStore.save(expired, defaults: defaults, vault: vault))
+
+        let api = RecoveryAPI()
+        let store = HomeStore(defaultsSuiteName: suite, credentialVault: vault, cloudAPIFactory: { _ in api })
+        store.renewMiSession = { _ in throw URLError(.notConnectedToInternet) }
+        defer { store.cancelMiSessionRenewal(); store.eventTask?.cancel(); store.shutdownCurrentProvider() }
+        #expect(await wait { store.connectionIssue?.recovery == .retryRenewal })
+        #expect(store.miSessionExpiryState() == .valid)
+        #expect(try MiSessionStore.loadChecked(defaults: defaults, vault: vault) == expired)
+
+        store.renewMiSession = { _ in throw MiSessionRenewalError.rejected }
+        store.refreshNow()
+        #expect(await wait { store.connectionIssue?.recovery == .rescan })
+        #expect(store.miSessionExpiryState() == .expired)
+        #expect(try MiSessionStore.loadChecked(defaults: defaults, vault: vault)?.renewalToken == nil)
+        #expect(try MiSessionStore.loadChecked(defaults: defaults, vault: vault)?.serviceToken == expired.serviceToken)
+    }
+
+    @Test("A transient verification error retains the candidate and any rotated renewal token")
+    func retainsUnverifiedRenewalCandidate() async throws {
+        var expired = session
+        expired.expiresAt = .distantPast
+        expired.renewalToken = "old-account-fixture"
+        var replacement = expired
+        replacement.expiresAt = nil
+        replacement.serviceToken = "new-service"
+        replacement.renewalToken = "rotated-account-fixture"
+        let renewed = replacement
+        let vault = CredentialVault(storage: MemoryVaultStorage().storage)
+        let suite = "test.cloud-renewal-verify.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(HomeBackend.xiaomiCloud.rawValue, forKey: "home_backend")
+        #expect(MiSessionStore.save(expired, defaults: defaults, vault: vault))
+
+        let api = RecoveryAPI()
+        await api.fail(.devices, with: .http(503))
+        let store = HomeStore(defaultsSuiteName: suite, credentialVault: vault, cloudAPIFactory: { _ in api })
+        let calls = ScriptedTransport.Counter()
+        store.renewMiSession = { _ in
+            #expect(calls.increment() == 1)
+            return renewed
+        }
+        defer { store.cancelMiSessionRenewal(); store.eventTask?.cancel(); store.shutdownCurrentProvider() }
+        #expect(await wait { store.connectionIssue?.recovery == .retryRenewal })
+        #expect(try MiSessionStore.loadChecked(defaults: defaults, vault: vault) == expired)
+
+        await api.recover()
+        store.refreshNow()
+        #expect(await wait { store.connectionStatus.isConnected })
+        #expect(try MiSessionStore.loadChecked(defaults: defaults, vault: vault) == renewed)
+    }
+
     @Test("Known expiry prevents cloud requests and scanning again restores the same account")
     func datedExpiryAndRescan() async throws {
         var expired = session

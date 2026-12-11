@@ -65,6 +65,7 @@ extension HomeStore {
                     return
                 }
                 pendingMiSession = nil
+                syncMiBridgeSession(session)
             }
             eventTask?.cancel()
             shutdownCurrentProvider()
@@ -91,9 +92,20 @@ extension HomeStore {
 
     public var miSessionRegion: String { activeMiSession?.region ?? miCloudRegion.rawValue }
 
+    @discardableResult
+    func saveActiveMiSession(_ session: MiSession) -> Bool {
+        let saved = MiSessionStore.save(session, defaults: userDefaults, vault: credentialVault)
+        pendingMiSession = saved ? nil : session
+        activeMiSession = session
+        credentialIssue = saved ? nil : Self.unsavedCredentialIssue
+        if saved { syncMiBridgeSession(session) }
+        return saved
+    }
+
     public func miSessionExpiryState(at now: Date = Date()) -> MiSessionExpiryState {
         guard homeBackend == .xiaomiCloud else { return .valid }
         if connectionIssue?.recovery == .rescan { return .expired }
+        if activeMiSession?.renewalToken != nil { return .valid }
         return MiSessionExpiryPolicy.state(expiresAt: miSessionExpiryDate, now: now)
     }
 }

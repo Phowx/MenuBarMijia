@@ -42,10 +42,8 @@ struct ConnectionRecoveryBanner: View {
                 if let rescan {
                     Button(L10n.tr("重新扫码", "Rescan QR"), action: rescan)
                         .buttonStyle(PillActionButtonStyle(isSelected: true, tintColor: .accentColor))
-                } else if !issue.recovery.requiresSignIn {
-                    Button(issue.recovery == .retryCredentials
-                           ? L10n.tr("重试凭据", "Retry Credentials")
-                           : L10n.tr("重试同步", "Retry Sync"), action: retry)
+                } else if !issue.recovery.requiresSignIn, issue.recovery != .renewingSession {
+                    Button(retryTitle, action: retry)
                         .buttonStyle(PillActionButtonStyle(isSelected: true, tintColor: .accentColor))
                 }
                 if let openConnection {
@@ -59,5 +57,13 @@ struct ConnectionRecoveryBanner: View {
         .adaptiveGlass(in: RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("connection-recovery")
+    }
+
+    private var retryTitle: String {
+        switch issue.recovery {
+        case .retryCredentials: L10n.tr("重试凭据", "Retry Credentials")
+        case .retryRenewal: L10n.tr("重试续期", "Retry Renewal")
+        default: L10n.tr("重试同步", "Retry Sync")
+        }
     }
 }

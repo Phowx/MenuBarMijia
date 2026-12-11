@@ -79,7 +79,9 @@ def prepare(stage, bundle, address):
         raise ValueError("LaunchAgent 配置必须包含真实设备，且不能包含模拟设备")
     private_write(stage / "config.toml", config.encode())
     for filename in DATA_PATHS[1:]:
-        private_write(stage / filename, (bundle / filename).read_bytes())
+        source = bundle / filename
+        if filename != "cloud-session.json" or source.is_file():
+            private_write(stage / filename, source.read_bytes())
     return len(devices)
 
 
@@ -135,7 +137,7 @@ def install_locked(runtime, logs, plist, upgrade, bundle, address):
             previous = stage / "previous"
             previous.mkdir()
             with ExitStack() as rollback:
-                names = CODE_PATHS if upgrade else CODE_PATHS + DATA_PATHS
+                names = CODE_PATHS if upgrade else CODE_PATHS + tuple(name for name in DATA_PATHS if (stage / name).is_file())
                 replace_files((stage / name for name in names), runtime, previous, rollback)
                 if not upgrade:
                     install_agent(runtime, logs, plist, python)

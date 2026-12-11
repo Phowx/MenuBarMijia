@@ -27,7 +27,7 @@ This fork is maintained for personal macOS use. Speech input, natural-language c
 - Typed Shortcuts actions for device toggling, scenes and climate queries.
 - Confirmed external actions through `menumijia://toggle?device=<id>` and `menumijia://scene?name=<name>`; the former `ask` route is rejected.
 
-Device capabilities depend on the model and backend. Xiaomi Cloud requires internet access and periodic QR sign-in. If Xiaomi supplies an expiry date, the panel warns 3 days ahead. You can scan again from the panel. The two backends are used one at a time. General miIO LAN control is unavailable.
+Device capabilities depend on the model and backend. Xiaomi Cloud requires internet access. The macOS app attempts automatic renewal in Xiaomi Cloud mode when the QR sign-in supplies a renewal credential. Scan again from the panel if an older session lacks the credential or Xiaomi rejects renewal. The two backends are used one at a time. General miIO LAN control is unavailable.
 
 <details>
 <summary>A wider panel with the same device controls</summary>

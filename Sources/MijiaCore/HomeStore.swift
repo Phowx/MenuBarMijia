@@ -183,10 +183,14 @@ public final class HomeStore {
 
     public internal(set) var miSessionMaskedUserId: String?
     var activeMiSession: MiSession?
+    public internal(set) var miBridgeSessionShareError: String?
     var pendingMiSession: MiSession?
     var pendingHAToken: String?
     let credentialVault: CredentialVault?
     let cloudAPIFactory: MiCloudProvider.APIFactory
+    var renewMiSession: @Sendable (MiSession) async throws -> MiSession = { try await MiAccountLogin().renew($0) }
+    @ObservationIgnored var miSessionRenewalTask: Task<Void, Never>?
+    @ObservationIgnored var miSessionRenewalRetryDelay: Task<Void, Never>?
     var miSessionScopeIdentifier: String? {
         didSet { syncSensorHistoryScope() }
     }
@@ -363,6 +367,9 @@ public final class HomeStore {
         }
         syncSensorHistoryScope()
         startListening()
+        if case .success(let session) = miSessionResult {
+            syncMiBridgeSession(session)
+        }
         retiredTimerData = userDefaults.data(forKey: RetiredAssistantData.timerStorageKey)
         RetiredAssistantData.cleanPreferences(in: ud)
         if !isTestEnvironment { RetiredAssistantData.cleanCredentials() }

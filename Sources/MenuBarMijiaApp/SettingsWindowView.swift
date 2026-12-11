@@ -92,7 +92,7 @@ public struct SettingsWindowView: View {
         switch tab {
         case .general: GeneralSettingsTab(store: store)
         case .connection: ConnectionSettingsTab(store: store)
-        case .homeKitBridge: HomeKitBridgeSettings()
+        case .homeKitBridge: HomeKitBridgeSettings(store: store)
         case .appearance: AppearanceSettingsTab(store: store)
         case .privacy: PrivacySettingsTab(store: store)
         case .about: AboutSettingsTab(store: store)
