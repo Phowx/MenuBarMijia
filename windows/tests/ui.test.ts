@@ -1108,7 +1108,6 @@ describe("全关 (#23)", () => {
 
 describe("Xiaomi cloud region switch (#37)", () => {
   it("names the current region in the empty state and saves a newly selected region", async () => {
-    localStorage.removeItem("menumijia.windows.update.v1");
     localStorage.setItem("menumijia.windows.settings.v2", JSON.stringify({
       connectionMode: "xiaomiCloud",
       hasCompletedOnboarding: true,

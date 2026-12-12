@@ -203,21 +203,10 @@ public final class HomeStore {
     public var onOpenCameraLiveView: ((SmartDevice) -> Void)?
     public internal(set) var activeLiveCameraDeviceId: String?
     public static let cameraStreamURLsKey = "camera_stream_urls_v1"
-    public static let automaticUpdateCheckInterval: TimeInterval = 6 * 3600
-    public internal(set) var updateState: AppUpdateState = .idle
-    /// Legacy updater helpers remain independently testable; this personal app has no update
-    /// UI or background checker, and never restores a previous build's automatic-update opt-in.
-    public var automaticallyChecksForUpdates: Bool = false
-    public var onTerminateForUpdate: (() -> Void)?
-    public var updater: AppUpdater
     /// Local energy history fed by provider snapshots (#62).
     public let energyHistory: EnergyHistory
     /// Local + cloud merged history for temperature and humidity sensors.
     public let sensorHistory: SensorHistory
-    var updateTask: Task<Void, Never>?
-    var activeUpdateAttemptID: UUID?
-
-
     public internal(set) var discoveredHAInstances: [HADiscoveredInstance] = []
     /// Another Home Assistant address found after disconnects; only used if the user taps 切换 (#18).
     public internal(set) var pendingHAAddressSuggestion: HADiscoveredInstance?
@@ -252,7 +241,6 @@ public final class HomeStore {
     public init(
         provider: (any HomeProvider)? = nil,
         defaultsSuiteName: String? = nil,
-        updater: AppUpdater? = nil,
         credentialVault: CredentialVault? = nil,
         cloudAPIFactory: @escaping MiCloudProvider.APIFactory = { MiCloudClient(session: $0) }
     ) {
@@ -262,7 +250,6 @@ public final class HomeStore {
         self.cloudAPIFactory = cloudAPIFactory
         let isTestEnvironment = (provider != nil || defaultsSuiteName != nil)
         self.isTestEnvironment = isTestEnvironment
-        self.updater = updater ?? AppUpdater()
         self.energyHistory = EnergyHistory(defaults: ud)
         self.sensorHistory = SensorHistory(defaults: ud)
         // ≤1.0.6 mirrored credentials into plain `UserDefaults`; move them into the Keychain before any read (#16).
@@ -272,7 +259,6 @@ public final class HomeStore {
         let boolOrDefaultTrue = { (key: String) -> Bool in
             ud.object(forKey: key) == nil ? true : ud.bool(forKey: key)
         }
-        self.automaticallyChecksForUpdates = false
         ud.removeObject(forKey: "automatically_checks_for_updates")
 
         let savedLangPref = ud.string(forKey: "app_language").flatMap(AppLanguagePreference.init(rawValue:)) ?? .system

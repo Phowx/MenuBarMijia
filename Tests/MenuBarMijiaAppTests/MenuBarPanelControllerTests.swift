@@ -561,7 +561,6 @@ struct MenuBarPanelControllerTests {
         defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
         guard let defaults = UserDefaults(suiteName: suite) else { return }
         defaults.set(true, forKey: "has_completed_onboarding")
-        defaults.set(false, forKey: "automatically_checks_for_updates")
 
         let store = HomeStore(provider: MockHomeProvider(snapshot: base), defaultsSuiteName: suite)
         for _ in 0..<50 where store.rooms.count < rooms.count {
@@ -734,7 +733,6 @@ struct MenuBarPanelControllerTests {
         defaults.set(true, forKey: "has_completed_onboarding")
         defaults.set(AppLanguagePreference.zhHans.rawValue, forKey: "app_language")
         defaults.set(TemperatureUnitPreference.celsius.rawValue, forKey: TemperatureUnitPreference.storageKey)
-        defaults.set(false, forKey: "automatically_checks_for_updates")
         defaults.set(true, forKey: "compact_grid_mode")
 
         let store = HomeStore(

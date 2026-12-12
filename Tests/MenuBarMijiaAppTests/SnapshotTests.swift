@@ -482,7 +482,6 @@ private struct SnapshotFixture {
         defaults.set(AppLanguagePreference.zhHans.rawValue, forKey: "app_language")
         defaults.set(TemperatureUnitPreference.celsius.rawValue, forKey: TemperatureUnitPreference.storageKey)
         // The panel's `.task` checks for updates; keep the snapshot offline and deterministic.
-        defaults.set(false, forKey: "automatically_checks_for_updates")
 
         if let miSession {
             MiSessionStore.save(miSession, defaults: defaults)

@@ -22,5 +22,4 @@ tauri-plugin-autostart = "2"
 keyring = { version = "3", features = ["windows-native"] }
 
 [dev-dependencies]
-ring = "0.17"
 tauri = { version = "2", features = ["test"] }
