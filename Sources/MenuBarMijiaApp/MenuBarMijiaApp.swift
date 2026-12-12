@@ -25,7 +25,14 @@ struct MenuBarMijiaApp: App {
         // window survives switching to the browser to copy a token (#42).
         Settings {
             SettingsWindowView(store: HomeStore.shared)
+                .overlay(alignment: .bottomTrailing) {
+                    SettingsWindowResizeHandle()
+                        .frame(width: 18, height: 18)
+                        .padding(2)
+                        .accessibilityLabel(L10n.tr("调整设置窗口大小", "Resize Settings Window"))
+                }
         }
+        .windowResizability(.contentMinSize)
     }
 }
 

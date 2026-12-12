@@ -46,11 +46,6 @@ enum HomeKitBridgeAgent {
         case start, stop, restart
     }
 
-    struct Snapshot: Sendable {
-        let state: State
-        let log: String?
-    }
-
     private static let label = "io.github.phowx.mi-homekit-bridge"
     private static var domain: String { "gui/\(getuid())" }
     private static var target: String { "\(domain)/\(label)" }
@@ -63,8 +58,8 @@ enum HomeKitBridgeAgent {
             .appendingPathComponent("Library/Logs/MiHomeKitBridge/bridge.log")
     }
 
-    static func snapshot() -> Snapshot {
-        Snapshot(state: (try? state()) ?? .unavailable, log: try? logTail())
+    static func currentState() -> State {
+        (try? state()) ?? .unavailable
     }
 
     static func perform(_ action: Action) throws {
@@ -104,20 +99,6 @@ enum HomeKitBridgeAgent {
         return .starting
     }
 
-    private static func logTail() throws -> String {
-        let file = try FileHandle(forReadingFrom: logFile)
-        defer { try? file.close() }
-        let end = try file.seekToEnd()
-        let bytes = min(end, 65_536)
-        try file.seek(toOffset: end - bytes)
-        let data = try file.read(upToCount: Int(bytes)) ?? Data()
-        let text = String(decoding: data, as: UTF8.self)
-        if bytes < end, let newline = text.firstIndex(of: "\n") {
-            return String(text.suffix(from: text.index(after: newline)))
-        }
-        return text
-    }
-
     private static func requireSuccess(_ arguments: String...) throws {
         let result = try run(arguments)
         guard result.code == 0 else {
@@ -144,7 +125,7 @@ enum HomeKitBridgeAgent {
 struct HomeKitBridgeSettings: View {
     let store: HomeStore
     @State private var section: BridgeManagementSection = .service
-    @State private var snapshot = HomeKitBridgeAgent.Snapshot(state: .checking, log: nil)
+    @State private var state = HomeKitBridgeAgent.State.checking
     @State private var busy = false
     @State private var refreshing = false
     @State private var error: String?
@@ -165,7 +146,7 @@ struct HomeKitBridgeSettings: View {
             if section == .service {
                 serviceView
             } else {
-                HomeKitBridgeManagement(section: $section, servicePID: snapshot.state.pid)
+                HomeKitBridgeManagement(section: $section, servicePID: state.pid)
             }
         }
         .task {
@@ -178,70 +159,53 @@ struct HomeKitBridgeSettings: View {
     }
 
     private var serviceView: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: DesignTokens.Settings.rowSpacing) {
-                SettingsSection(title: L10n.tr("运行状态", "Service Status")) {
-                    Text(snapshot.state.label)
-                        .monospacedDigit()
-                        .accessibilityIdentifier("homekit-bridge-status")
-                    HStack {
-                        Button(L10n.tr("启动桥接", "Start Bridge")) { control(.start) }
-                            .disabled(busy || !snapshot.state.canStart)
-                        Button(L10n.tr("停止桥接", "Stop Bridge")) { control(.stop) }
-                            .disabled(busy || !snapshot.state.isLoaded)
-                        Button(L10n.tr("重启桥接", "Restart Bridge")) { control(.restart) }
-                            .disabled(busy || !snapshot.state.isLoaded)
-                        Button(L10n.tr("刷新状态", "Refresh Status")) { Task { await refresh() } }
-                            .disabled(busy || refreshing)
-                        if busy {
-                            ProgressView().controlSize(.small)
-                        }
-                    }
-                    if let error {
-                        Text(error).foregroundStyle(.red).textSelection(.enabled)
+        VStack(alignment: .leading, spacing: DesignTokens.Settings.rowSpacing) {
+            SettingsSection(title: L10n.tr("运行状态", "Service Status")) {
+                Text(state.label)
+                    .monospacedDigit()
+                    .accessibilityIdentifier("homekit-bridge-status")
+                HStack {
+                    Button(L10n.tr("启动桥接", "Start Bridge")) { control(.start) }
+                        .disabled(busy || !state.canStart)
+                    Button(L10n.tr("停止桥接", "Stop Bridge")) { control(.stop) }
+                        .disabled(busy || !state.isLoaded)
+                    Button(L10n.tr("重启桥接", "Restart Bridge")) { control(.restart) }
+                        .disabled(busy || !state.isLoaded)
+                    Button(L10n.tr("刷新状态", "Refresh Status")) { Task { await refresh() } }
+                        .disabled(busy || refreshing)
+                    if busy {
+                        ProgressView().controlSize(.small)
                     }
                 }
-                SettingsSection(title: L10n.tr("米家授权", "Xiaomi Home Sign-in")) {
-                    Text(sharesSession
-                        ? L10n.tr("主程序重新扫码后，桥接会自动使用新授权。", "The bridge uses the new sign-in after you scan again in MenuBarMijia.")
-                        : L10n.tr("让桥接使用主程序当前的米家授权。", "Use MenuBarMijia’s current Xiaomi Home sign-in for the bridge."))
-                        .foregroundStyle(.secondary)
-                    HStack {
-                        Button(sharesSession ? L10n.tr("同步当前授权", "Sync Current Sign-in") : L10n.tr("使用主程序授权", "Use MenuBarMijia Sign-in")) {
-                            shareSession(true)
-                        }
-                        .disabled(!store.canShareMiSessionWithBridge)
-                        if sharesSession {
-                            Button(L10n.tr("停止共享", "Stop Sharing")) { shareSession(false) }
-                        }
-                    }
-                    if let message = shareError ?? store.miBridgeSessionShareError {
-                        Text(message).foregroundStyle(.red)
-                    } else if !store.canShareMiSessionWithBridge {
-                        Text(L10n.tr("请先安装或升级桥接后台。", "Install or upgrade the bridge runtime first."))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                SettingsSection(title: L10n.tr("桥接日志", "Bridge Log")) {
-                    if let log = snapshot.log, !log.isEmpty {
-                        ScrollView([.horizontal, .vertical]) {
-                            Text(log)
-                                .font(.system(size: DesignTokens.TypeSize.caption, design: .monospaced))
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .frame(minHeight: 200)
-                        Button(L10n.tr("打开日志文件", "Open Log File")) {
-                            NSWorkspace.shared.open(HomeKitBridgeAgent.logFile)
-                        }
-                    } else {
-                        Text(L10n.tr("暂无桥接日志", "No bridge logs yet")).foregroundStyle(.secondary)
-                    }
+                if let error {
+                    Text(error).foregroundStyle(.red).textSelection(.enabled)
                 }
             }
-            .padding(.horizontal, 30)
-            .padding(.bottom, 16)
+            SettingsSection(title: L10n.tr("米家授权", "Xiaomi Home Sign-in")) {
+                Text(sharesSession
+                    ? L10n.tr("主程序重新扫码后，桥接会自动使用新授权。", "The bridge uses the new sign-in after you scan again in MenuBarMijia.")
+                    : L10n.tr("让桥接使用主程序当前的米家授权。", "Use MenuBarMijia’s current Xiaomi Home sign-in for the bridge."))
+                    .foregroundStyle(.secondary)
+                HStack {
+                    Button(sharesSession ? L10n.tr("同步当前授权", "Sync Current Sign-in") : L10n.tr("使用主程序授权", "Use MenuBarMijia Sign-in")) {
+                        shareSession(true)
+                    }
+                    .disabled(!store.canShareMiSessionWithBridge)
+                    if sharesSession {
+                        Button(L10n.tr("停止共享", "Stop Sharing")) { shareSession(false) }
+                    }
+                }
+                if let message = shareError ?? store.miBridgeSessionShareError {
+                    Text(message).foregroundStyle(.red)
+                } else if !store.canShareMiSessionWithBridge {
+                    Text(L10n.tr("请先安装或升级桥接后台。", "Install or upgrade the bridge runtime first."))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            HomeKitBridgeLogView()
         }
+        .padding(.horizontal, 30)
+        .padding(.bottom, 16)
     }
 
     private func shareSession(_ enabled: Bool) {
@@ -258,9 +222,9 @@ struct HomeKitBridgeSettings: View {
         guard !busy, !refreshing else { return }
         refreshing = true
         defer { refreshing = false }
-        let result = await Task.detached { HomeKitBridgeAgent.snapshot() }.value
+        let result = await Task.detached { HomeKitBridgeAgent.currentState() }.value
         if !busy {
-            snapshot = result
+            state = result
         }
     }
 
@@ -275,7 +239,7 @@ struct HomeKitBridgeSettings: View {
             } catch {
                 self.error = error.localizedDescription
             }
-            snapshot = await Task.detached { HomeKitBridgeAgent.snapshot() }.value
+            state = await Task.detached { HomeKitBridgeAgent.currentState() }.value
         }
     }
 }
