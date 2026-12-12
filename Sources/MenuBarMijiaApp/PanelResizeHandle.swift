@@ -14,7 +14,7 @@ struct PanelResizeHandle: NSViewRepresentable {
     }
 }
 
-final class PanelResizeGrip: NSView {
+class WindowResizeGrip: NSView {
     private var startFrame: NSRect?
     private var startPointer: NSPoint?
 
@@ -34,22 +34,39 @@ final class PanelResizeGrip: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard let window, window.delegate is MenuBarPanelController else { return }
+        guard let window, canResize(window) else { return }
         startFrame = window.frame
         startPointer = window.convertPoint(toScreen: event.locationInWindow)
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let window, let controller = window.delegate as? MenuBarPanelController,
-              let startFrame, let startPointer else { return }
+        guard let window, let startFrame, let startPointer else { return }
         let point = window.convertPoint(toScreen: event.locationInWindow)
-        controller.resizePanel(from: startFrame, delta: NSSize(width: point.x - startPointer.x, height: startPointer.y - point.y))
+        resize(window, from: startFrame, delta: NSSize(width: point.x - startPointer.x, height: startPointer.y - point.y))
     }
 
     override func mouseUp(with event: NSEvent) {
         guard startFrame != nil else { return }
-        (window?.delegate as? MenuBarPanelController)?.rememberPanelSize()
+        if let window { finishResize(window) }
         startFrame = nil
         startPointer = nil
+    }
+
+    func canResize(_ window: NSWindow) -> Bool { true }
+    func resize(_ window: NSWindow, from start: NSRect, delta: NSSize) {}
+    func finishResize(_ window: NSWindow) {}
+}
+
+final class PanelResizeGrip: WindowResizeGrip {
+    override func canResize(_ window: NSWindow) -> Bool {
+        window.delegate is MenuBarPanelController
+    }
+
+    override func resize(_ window: NSWindow, from start: NSRect, delta: NSSize) {
+        (window.delegate as? MenuBarPanelController)?.resizePanel(from: start, delta: delta)
+    }
+
+    override func finishResize(_ window: NSWindow) {
+        (window.delegate as? MenuBarPanelController)?.rememberPanelSize()
     }
 }

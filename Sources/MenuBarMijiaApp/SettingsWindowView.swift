@@ -8,6 +8,8 @@ import MijiaCore
 /// The ⌘, window. Everything that used to live in the menu-bar popover's long form is split into
 /// tabs here so it survives switching to the browser to copy a token (audit #42).
 public struct SettingsWindowView: View {
+    static let minimumSize = NSSize(width: 740, height: 600)
+
     public let store: HomeStore
     @State private var tab: SettingsTab = .general
     /// The ⌘, window is a separate scene, so it must apply the app's appearance itself.
@@ -42,7 +44,10 @@ public struct SettingsWindowView: View {
                     settingsPage
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .frame(maxWidth: DesignTokens.Settings.contentWidth, maxHeight: .infinity)
+                .frame(
+                    maxWidth: tab == .homeKitBridge ? .infinity : DesignTokens.Settings.contentWidth,
+                    maxHeight: .infinity
+                )
                 .frame(maxWidth: .infinity)
             }
 
@@ -66,7 +71,7 @@ public struct SettingsWindowView: View {
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .preferredColorScheme((AppAppearance(rawValue: appearanceRaw) ?? .system).colorScheme)
-        .frame(minWidth: 740, idealWidth: 780, minHeight: 600, idealHeight: 680)
+        .frame(minWidth: Self.minimumSize.width, idealWidth: 780, minHeight: Self.minimumSize.height, idealHeight: 680)
         .font(.system(size: DesignTokens.TypeSize.body))
         .controlSize(.regular)
         .animation(reduceMotion ? nil : AppleMotion.pressFeedback, value: store.toastNotice)
@@ -99,6 +104,39 @@ public struct SettingsWindowView: View {
         }
     }
 
+}
+
+struct SettingsWindowResizeHandle: NSViewRepresentable {
+    func makeNSView(context: Context) -> SettingsResizeGrip {
+        SettingsResizeGrip()
+    }
+
+    func updateNSView(_ view: SettingsResizeGrip, context: Context) {
+        view.toolTip = L10n.tr("拖动调整设置窗口大小", "Drag to resize the Settings window")
+    }
+
+    final class SettingsResizeGrip: WindowResizeGrip {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            // The Settings scene can create a fixed-size window despite its scene resizability.
+            Task { @MainActor [weak self] in
+                guard let window = self?.window else { return }
+                window.styleMask.insert(.resizable)
+                window.contentMinSize = SettingsWindowView.minimumSize
+                window.contentMaxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+            }
+        }
+
+        override func resize(_ window: NSWindow, from start: NSRect, delta: NSSize) {
+            let minimum = window.frameRect(forContentRect: NSRect(origin: .zero, size: SettingsWindowView.minimumSize)).size
+            let visible = window.screen?.visibleFrame
+            let availableWidth = visible.map { $0.maxX - start.minX } ?? .infinity
+            let availableHeight = visible.map { start.maxY - $0.minY } ?? .infinity
+            let width = max(minimum.width, min(start.width + delta.width, availableWidth))
+            let height = max(minimum.height, min(start.height + delta.height, availableHeight))
+            window.setFrame(NSRect(x: start.minX, y: start.maxY - height, width: width, height: height), display: true)
+        }
+    }
 }
 
 enum SettingsTab: String, CaseIterable, Identifiable, Hashable {

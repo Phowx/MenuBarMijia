@@ -129,7 +129,7 @@ private enum BridgeRuntime {
     }
 
     static func restartIfLoaded() throws {
-        if HomeKitBridgeAgent.snapshot().state.isLoaded { try HomeKitBridgeAgent.perform(.restart) }
+        if HomeKitBridgeAgent.currentState().isLoaded { try HomeKitBridgeAgent.perform(.restart) }
     }
 
     private static func request<Result: Decodable>(_ action: String, input: Data? = nil) throws -> Result {
