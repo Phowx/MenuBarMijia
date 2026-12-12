@@ -1842,45 +1842,6 @@ input[type="checkbox"]:checked::after {
   flex: 0 0 auto;
 }
 
-.cc-update-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.cc-update-card.is-available {
-  padding: 10px 12px;
-  border-radius: 12px;
-  background: rgba(10, 132, 255, 0.09);
-  border: 1px solid rgba(10, 132, 255, 0.28);
-}
-
-.cc-update-notes {
-  max-height: 84px;
-  overflow-y: auto;
-  padding: 7px 9px;
-  margin-top: 6px;
-  border-radius: 8px;
-  background: rgba(127, 127, 127, 0.08);
-  font-size: 11px;
-  line-height: 1.45;
-  white-space: pre-wrap;
-  opacity: 0.85;
-}
-
-.cc-update-status {
-  font-size: 11px;
-  line-height: 1.4;
-  margin-top: 4px;
-  opacity: 0.78;
-}
-
-.cc-update-status.is-error {
-  color: #ff453a;
-  opacity: 1;
-}
-
 .cc-field select.cc-input {
   cursor: pointer;
 }

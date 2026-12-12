@@ -11,7 +11,7 @@ let package = Package(
         .executable(name: "MenuBarMijiaApp", targets: ["MenuBarMijiaApp"])
     ],
     dependencies: [
-        // UI snapshot tests (#46); baselines are recorded once on CI with SNAPSHOT_RECORD=1.
+        // UI snapshot tests (#46); record baselines locally with SNAPSHOT_RECORD=1.
         .package(url: "https://github.com/pointfreeco/swift-snapshot-testing", from: "1.19.7")
     ],
     targets: [

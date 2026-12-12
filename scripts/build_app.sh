@@ -10,11 +10,8 @@ fi
 
 VERSION="$(tr -d '[:space:]' < "$ROOT/VERSION" 2>/dev/null || echo 1.0.0)"
 BUILD_NUMBER="$(git -C "$ROOT" rev-list --count HEAD 2>/dev/null || echo 1)"
-# 留空 =优先使用本机钥匙串中的 "MenuBarMijia Release Signing" 固定签名证书（支持应用内自更新），
-# 找不到时退回本机临时 ad-hoc 签名；发布或 CI 可显式传入：
-#   MACOS_SIGNING_IDENTITY  codesign 身份名称（CI secret 导入后自动填）
-#   MACOS_CERT_SHA1         该证书的 SHA-1（40 位十六进制），会写进 Info.plist 供更新校验钉住
-# SIGN_IDENTITY 为旧调用方式（scripts/release.sh）保留。
+# 可通过 MACOS_SIGNING_IDENTITY 或 SIGN_IDENTITY 指定本机签名身份。
+# 留空时优先使用钥匙串中现有的 "MenuBarMijia Release Signing"，找不到则使用 ad-hoc 签名。
 DEFAULT_RELEASE_SIGN_IDENTITY="MenuBarMijia Release Signing"
 if [ -z "${MACOS_SIGNING_IDENTITY:-}" ] && [ -z "${SIGN_IDENTITY:-}" ]; then
     if security find-identity -v -p codesigning 2>/dev/null | grep -Fq "\"$DEFAULT_RELEASE_SIGN_IDENTITY\""; then
@@ -25,28 +22,6 @@ if [ -z "${MACOS_SIGNING_IDENTITY:-}" ] && [ -z "${SIGN_IDENTITY:-}" ]; then
 else
     SIGN_IDENTITY="${MACOS_SIGNING_IDENTITY:-${SIGN_IDENTITY:--}}"
 fi
-MACOS_CERT_SHA1="$(printf '%s' "${MACOS_CERT_SHA1:-}" | tr 'A-F' 'a-f')"
-if [ "$SIGN_IDENTITY" != "-" ] && [ -z "$MACOS_CERT_SHA1" ]; then
-    MACOS_CERT_SHA1="$(security find-identity -v -p codesigning 2>/dev/null \
-        | awk -v id="$SIGN_IDENTITY" 'index($0, id) { print $2; exit }' \
-        | tr 'A-F' 'a-f' || true)"
-fi
-if [ "$SIGN_IDENTITY" != "-" ] && [ -z "$MACOS_CERT_SHA1" ]; then
-    MACOS_CERT_SHA1="$(security find-certificate -c "$SIGN_IDENTITY" -p 2>/dev/null \
-        | openssl x509 -noout -fingerprint -sha1 2>/dev/null \
-        | sed 's/^.*=//' \
-        | tr -d ':' \
-        | tr 'A-F' 'a-f' || true)"
-fi
-if [ "$SIGN_IDENTITY" != "-" ] && [ -z "$MACOS_CERT_SHA1" ]; then
-    echo "❌ 无法确定签名证书 SHA-1，已停止打包；应用内更新必须钉住签名身份。" >&2
-    exit 1
-fi
-if [ -n "$MACOS_CERT_SHA1" ] && ! printf '%s' "$MACOS_CERT_SHA1" | grep -Eq '^[0-9a-f]{40}$'; then
-    echo "❌ MACOS_CERT_SHA1 必须是 40 位十六进制证书 SHA-1" >&2
-    exit 1
-fi
-
 echo "▶ 正在编译 MenuBarMijiaApp $VERSION (Release Universal: arm64 + x86_64)..."
 swift build -c release --product MenuBarMijiaApp --arch arm64 --arch x86_64
 
@@ -315,20 +290,14 @@ else
     generate_app_intents_metadata
 fi
 
-if [ -n "$MACOS_CERT_SHA1" ] && [ "$SIGN_IDENTITY" != "-" ]; then
-    /usr/libexec/PlistBuddy -c "Delete :MijiaCodeSignCertSHA1" "$APP_DIR/Contents/Info.plist" >/dev/null 2>&1 || true
-    /usr/libexec/PlistBuddy -c "Add :MijiaCodeSignCertSHA1 string $MACOS_CERT_SHA1" "$APP_DIR/Contents/Info.plist"
-    echo "🔏 已钉住代码签名证书 SHA-1：$MACOS_CERT_SHA1"
-fi
-
 if [ "$SIGN_IDENTITY" = "-" ]; then
-    echo "⚠️ 未设置 MACOS_SIGNING_IDENTITY：使用 ad-hoc 签名，仅适合本机运行，应用内更新已禁用；发布包必须用固定证书签名。"
+    echo "ℹ️ 使用 ad-hoc 签名，供本机运行。"
     if [ -f "$APP_DIR/Contents/Resources/bin/go2rtc" ]; then
         codesign --force --sign - "$APP_DIR/Contents/Resources/bin/go2rtc"
     fi
     codesign --force --sign - "$APP_DIR"
 else
-    # 正式签名：开启 Hardened Runtime（苹果公证的前提），。
+    # 使用证书签名时开启 Hardened Runtime。
     # 只有 Apple 签发的证书才向苹果申请时间戳；自签名证书没有 Apple 信任链，申请会失败。
     CODESIGN_ARGS=(--force --options runtime)
     if security find-certificate -c "$SIGN_IDENTITY" -p 2>/dev/null \
