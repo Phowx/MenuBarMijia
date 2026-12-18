@@ -3,7 +3,7 @@ import Testing
 @testable import MijiaCore
 
 struct CloudResponseValidationTests {
-    @Test("HTTP errors cannot be disguised by a success envelope", arguments: [401, 403, 429, 500, 503])
+    @Test("HTTP errors cannot be disguised by a success envelope", arguments: [401, 403, 426, 429, 500, 503])
     func httpErrors(_ status: Int) {
         let expected: MiCloudError = status == 401 ? .sessionExpired : .http(status)
         #expect(throws: expected) {
@@ -124,6 +124,221 @@ struct CloudRecoveryTests {
         #expect(store.miSessionExpiryState() == .expired)
     }
 
+    @Test("HTTP 426 with Upgrade bypasses session recovery and endpoint fallback")
+    func explicitUpgrade() async {
+        let transport = ScriptedTransport { _ in (426, ["Upgrade": "HTTP/3.0"], "") }
+        let client = MiCloudClient(session: session, transport: transport)
+        await #expect(throws: MiCloudError.upgradeRequired) { try await client.deviceList() }
+        #expect(transport.requests.count == 1)
+        #expect(!ConnectionIssue(error: MiCloudError.upgradeRequired).shouldProbeMiSession)
+    }
+
+    @Test("Ambiguous HTTP 426 probes once and only persists a verified replacement",
+          arguments: ["success", "rejected", "persistent", "noCredential", "rooms"])
+    func probe426(scenario: String) async throws {
+        var previous = session
+        if scenario != "noCredential" { previous.renewalToken = "account-fixture" }
+        var candidate = previous
+        candidate.serviceToken = "candidate-service"
+        let renewed = candidate
+        let originalAPI = RecoveryAPI()
+        await originalAPI.fail(.devices, with: .http(426))
+        let replacementAPI = RecoveryAPI()
+        if scenario == "persistent" { await replacementAPI.fail(.devices, with: .http(426)) }
+        if scenario == "rooms" { await replacementAPI.fail(.rooms, with: .http(426)) }
+        let vault = CredentialVault(storage: MemoryVaultStorage().storage)
+        let suite = "test.cloud-426.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(HomeBackend.xiaomiCloud.rawValue, forKey: "home_backend")
+        #expect(MiSessionStore.save(previous, defaults: defaults, vault: vault))
+        let store = HomeStore(defaultsSuiteName: suite, credentialVault: vault, cloudAPIFactory: {
+            $0.serviceToken == renewed.serviceToken ? replacementAPI : originalAPI
+        })
+        defer { store.cancelMiSessionRenewal(); store.eventTask?.cancel(); store.shutdownCurrentProvider() }
+        let calls = ScriptedTransport.Counter()
+        store.renewMiSession = { _ in
+            #expect(calls.increment() == 1)
+            if scenario == "rejected" { throw MiSessionRenewalError.rejected }
+            return renewed
+        }
+        if scenario == "success" {
+            #expect(await wait { store.connectionStatus.isConnected })
+            #expect(!store.didProbeMiSession)
+        } else {
+            #expect(await wait {
+                store.connectionIssue?.shouldProbeMiSession == true && store.miSessionProbeTask == nil
+                    && (scenario != "rooms" || store.activeMiSession == renewed)
+            })
+            #expect(store.connectionIssue?.recovery == .retrySync)
+            await store.provider.refreshNow()
+            try await Task.sleep(for: .milliseconds(30))
+            #expect(store.miSessionProbeTask == nil)
+        }
+        #expect(calls.count == (scenario == "noCredential" ? 0 : 1))
+        let expected = ["success", "rooms"].contains(scenario) ? renewed : previous
+        #expect(try MiSessionStore.loadChecked(defaults: defaults, vault: vault) == expected)
+    }
+
+    @Test("Manual renewal verifies once, preserves the old session on failure and logs no secrets",
+          arguments: ["success", "noCredential", "rejected", "verifyFailed"])
+    func manualRenewal(scenario: String) async throws {
+        let suite = "test.manual-renewal.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(HomeBackend.xiaomiCloud.rawValue, forKey: "home_backend")
+        let vault = CredentialVault(storage: MemoryVaultStorage().storage)
+        var original = session
+        if scenario != "noCredential" { original.renewalToken = "sensitive-pass" }
+        #expect(MiSessionStore.save(original, defaults: defaults, vault: vault))
+        let api = RecoveryAPI()
+        let candidateAPI = RecoveryAPI()
+        if scenario == "verifyFailed" {
+            await candidateAPI.fail(.devices, with: .api(code: 500, message: "sensitive-server-text"))
+        }
+        let store = HomeStore(defaultsSuiteName: suite, credentialVault: vault, cloudAPIFactory: {
+            $0.serviceToken == "sensitive-new" ? candidateAPI : api
+        })
+        defer { store.cancelMiSessionRenewal(); store.eventTask?.cancel(); store.shutdownCurrentProvider() }
+        let calls = ScriptedTransport.Counter()
+        store.renewMiSession = { old in
+            _ = calls.increment()
+            if scenario == "rejected" { throw MiSessionRenewalError.rejected }
+            var new = old
+            new.serviceToken = "sensitive-new"
+            return new
+        }
+        #expect(store.hasMiRenewalCredential == (scenario != "noCredential"))
+        store.renewMiSessionNow()
+        store.renewMiSessionNow()
+        #expect(store.isMiRenewing == (scenario != "noCredential"))
+        #expect(await wait { !store.isMiRenewing })
+        #expect(calls.count == (scenario == "noCredential" ? 0 : 1))
+        let events = store.miAuthDiagnostics.map(\.event)
+        #expect(events.contains(.manual) == (scenario != "noCredential"))
+        #expect(events.contains(.saved) == (scenario == "success"))
+        #expect(events.contains(.failed) == (scenario == "verifyFailed" || scenario == "rejected"))
+        #expect(events.contains(.rejected) == (scenario == "rejected"))
+        #expect(!events.contains { $0.message.contains("sensitive") || $0.message.contains("test-session") })
+        let persisted = try MiSessionStore.loadChecked(defaults: defaults, vault: vault)
+        if scenario == "success" {
+            #expect(persisted?.serviceToken == "sensitive-new")
+        } else {
+            #expect(persisted == original)
+        }
+        for code in 0...100 { store.recordMiAuth(.http(code)) }
+        #expect(store.miAuthDiagnostics.count > 100)
+        #expect(store.miAuthDiagnostics.first?.event == .http(100))
+        store.clearMiAuthDiagnostics()
+        #expect(store.miAuthDiagnostics.isEmpty)
+    }
+
+    @Test("Scheduled renewal is opt-in, catches up after launch and never overlaps",
+          arguments: ["success", "network", "rejected", "disabled", "verification"])
+    func scheduledRenewal(scenario: String) async throws {
+        let suite = "test.scheduled-renewal.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(HomeBackend.xiaomiCloud.rawValue, forKey: "home_backend")
+        let vault = CredentialVault(storage: MemoryVaultStorage().storage)
+        var original = session
+        original.renewalToken = "account-fixture"
+        #expect(MiSessionStore.save(original, defaults: defaults, vault: vault))
+        let api = RecoveryAPI()
+        let first = HomeStore(defaultsSuiteName: suite, credentialVault: vault, cloudAPIFactory: { _ in api })
+        #expect(!first.miProactiveRenewalEnabled)
+        #expect(first.miLastAuthorization == nil)
+        first.setMiProactiveRenewal(true)
+        let next = try #require(first.miNextRenewal)
+        #expect(abs(next.timeIntervalSinceNow - 432000) < 5)
+        let earlier = Date().addingTimeInterval(-6 * 86400)
+        first.noteMiAuthorization(original, at: earlier)
+        if scenario == "disabled" { first.setMiProactiveRenewal(false) }
+        first.cancelMiSessionRenewal()
+        first.eventTask?.cancel()
+        first.shutdownCurrentProvider()
+
+        let candidateAPI = RecoveryAPI()
+        if scenario == "verification" { await candidateAPI.fail(.devices, with: .http(503)) }
+        let store = HomeStore(defaultsSuiteName: suite, credentialVault: vault, cloudAPIFactory: {
+            $0.serviceToken == "scheduled-session" ? candidateAPI : api
+        })
+        defer { store.cancelMiSessionRenewal(); store.eventTask?.cancel(); store.shutdownCurrentProvider() }
+        let calls = ScriptedTransport.Counter()
+        store.renewMiSession = { old in
+            _ = calls.increment()
+            if scenario == "network" { throw URLError(.notConnectedToInternet) }
+            if scenario == "rejected" { throw MiSessionRenewalError.rejected }
+            var replacement = old
+            replacement.serviceToken = "scheduled-session"
+            return replacement
+        }
+        #expect(store.miProactiveRenewalEnabled == (scenario != "disabled"))
+        #expect(store.miAuthDiagnostics.contains { $0.event == .scheduleEnabled })
+        if scenario == "disabled" {
+            store.runScheduledMiRenewal()
+            #expect(store.miScheduleTask == nil)
+            #expect(store.miNextRenewal == nil)
+            #expect(calls.count == 0)
+            return
+        }
+        #expect(await wait { calls.count == 1 && !store.isMiRenewing })
+        store.setSystemActive(true)
+        store.runScheduledMiRenewal()
+        #expect(calls.count == 1)
+        let persisted = store.loadMiRenewalPlan(for: original)
+        #expect(persisted.nextAttempt == store.miNextRenewal)
+        if scenario == "success" {
+            let last = try #require(store.miLastAuthorization)
+            #expect(abs(last.timeIntervalSinceNow) < 5)
+            #expect(store.miNextRenewal == last.addingTimeInterval(432000))
+        } else {
+            #expect(store.activeMiSession == original)
+            #expect(store.miLastAuthorization == earlier)
+            if scenario == "rejected" {
+                #expect(store.miNextRenewal == nil)
+                #expect(store.miAuthDiagnostics.first?.event == .schedulePaused)
+            } else {
+                let retry = try #require(store.miNextRenewal)
+                #expect(abs(retry.timeIntervalSinceNow - 900) < 5)
+            }
+        }
+        var other = original
+        other.region = "de"
+        #expect(!store.loadMiRenewalPlan(for: other).enabled)
+        if scenario == "verification" {
+            await candidateAPI.recover()
+            store.miRenewalPlan.nextAttempt = .distantPast
+            store.runScheduledMiRenewal()
+            #expect(await wait { store.activeMiSession?.serviceToken == "scheduled-session" })
+            #expect(calls.count == 1)
+            #expect(store.miScheduledCandidate == nil)
+        }
+        store.clearMiAuthDiagnostics()
+        store.restoreMiAuthDiagnostics()
+        #expect(store.miAuthDiagnostics.isEmpty)
+        #expect(store.miLastAuthorization != nil)
+    }
+
+    @Test("Diagnostic retention is thirty days and backoff is bounded")
+    func diagnosticsRetention() throws {
+        let suite = "test.retention.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let store = HomeStore(provider: MockHomeProvider(), defaultsSuiteName: suite)
+        defer { store.eventTask?.cancel() }
+        store.clearMiAuthDiagnostics()
+        store.recordMiAuth(.manual)
+        let now = try #require(store.miAuthDiagnostics.first?.date)
+        store.pruneMiAuthDiagnostics(now: now.addingTimeInterval(29 * 86400))
+        #expect(store.miAuthDiagnostics.count == 1)
+        store.pruneMiAuthDiagnostics(now: now.addingTimeInterval(31 * 86400))
+        store.restoreMiAuthDiagnostics()
+        #expect(store.miAuthDiagnostics.isEmpty)
+        var plan = MiRenewalPlan()
+        let delays = (0..<5).map { _ in plan.retry(afterFailureAt: now) }
+        #expect(delays == [900, 3600, 21600, 86400, 86400])
+    }
+
     @Test("An expired service session renews, verifies and saves its replacement", arguments: [true, false])
     func renewExpiredMiSession(dated: Bool) async throws {
         var expired = session
@@ -217,7 +432,7 @@ struct CloudRecoveryTests {
         #expect(try MiSessionStore.loadChecked(defaults: defaults, vault: vault) == expired)
 
         await api.recover()
-        store.refreshNow()
+        store.renewMiSessionNow()
         #expect(await wait { store.connectionStatus.isConnected })
         #expect(try MiSessionStore.loadChecked(defaults: defaults, vault: vault) == renewed)
     }

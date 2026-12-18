@@ -1,6 +1,9 @@
 import CryptoKit
 import Foundation
 import Security
+import os
+
+private let loginLog = Logger(subsystem: "com.jryang1997.MenuBarMijia", category: "MiQRLogin")
 
 public struct QRLoginTicket: Equatable, Sendable {
     public let qrImageURL: URL
@@ -89,17 +92,20 @@ public struct MiAccountLogin: Sendable {
     private let redirectlessTransport: any MiHTTPTransport
     private let region: String
     private let pollRequestTimeout: TimeInterval
+    private let onPoll: @MainActor @Sendable (MiAuthDiagnostic.Event) -> Void
 
     public init(
         transport: any MiHTTPTransport = URLSessionMiTransport(),
         redirectlessTransport: (any MiHTTPTransport)? = nil,
         region: String = "cn",
-        pollRequestTimeout: TimeInterval = 15
+        pollRequestTimeout: TimeInterval = 60,
+        onPoll: @escaping @MainActor @Sendable (MiAuthDiagnostic.Event) -> Void = { _ in }
     ) {
         self.transport = transport
         self.redirectlessTransport = redirectlessTransport ?? URLSessionMiTransport(followRedirects: false)
         self.region = region
         self.pollRequestTimeout = pollRequestTimeout
+        self.onPoll = onPoll
     }
 
     public func start(now: Date = Date()) async throws -> QRLoginTicket {
@@ -118,7 +124,9 @@ public struct MiAccountLogin: Sendable {
         req.httpMethod = "GET"
         let (data, http) = try await transport.send(req)
         guard http.statusCode == 200 else { throw MiLoginError.http(http.statusCode) }
-        return try Self.parseTicket(data)
+        let ticket = try Self.parseTicket(data)
+        loginLog.notice("QR ticket received")
+        return ticket
     }
 
     public static func parseTicket(_ data: Data) throws -> QRLoginTicket {
@@ -135,40 +143,81 @@ public struct MiAccountLogin: Sendable {
 
     /// Long-polls until the QR code is scanned and confirmed, then fetches the service token.
     /// Honors task cancellation (throws `CancellationError`).
-    public func waitForScan(_ ticket: QRLoginTicket) async throws -> MiSession {
+    public func waitForScan(
+        _ ticket: QRLoginTicket,
+        onConfirmed: @MainActor @Sendable () -> Void = {}
+    ) async throws -> MiSession {
+        defer {
+            if Task.isCancelled { loginLog.notice("QR sign-in cancelled") }
+        }
+        loginLog.notice("QR polling started")
         let deadline = Date().addingTimeInterval(ticket.timeout)
-        var scanned: ScanResult?
-        while scanned == nil {
+        var transientFailures = 0
+        let scanned: ScanResult
+        polling: while true {
             try Task.checkCancellation()
-            guard Date() < deadline else { throw MiLoginError.qrExpired }
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { throw MiLoginError.qrExpired }
             var req = URLRequest(url: ticket.longPollURL)
-            req.timeoutInterval = pollRequestTimeout
+            req.timeoutInterval = min(pollRequestTimeout, remaining)
             do {
                 let (data, http) = try await transport.send(req)
-                if http.statusCode == 200 {
+                try Task.checkCancellation()
+                guard Date() < deadline else { throw MiLoginError.qrExpired }
+                switch http.statusCode {
+                case 200:
                     var result = try Self.parseScanResult(data)
                     if let url = http.url ?? req.url,
                        let cookie = Self.cookie(named: "passToken", in: http, url: url) {
                         result.renewalToken = Self.validRenewalToken(cookie.value) ?? result.renewalToken
                     }
                     scanned = result
-                } else {
-                    try await Task.sleep(for: .seconds(1))
+                    break polling
+                case 410:
+                    throw MiLoginError.qrExpired
+                case 204, 408:
+                    await onPoll(.qrRetry(http.statusCode))
+                    transientFailures = 0
+                    try await Task.sleep(for: .seconds(min(1, deadline.timeIntervalSinceNow)))
+                case 502, 503, 504:
+                    transientFailures += 1
+                    loginLog.notice("QR poll retryable HTTP \(http.statusCode, privacy: .public)")
+                    guard transientFailures < 3 else { throw MiLoginError.http(http.statusCode) }
+                    await onPoll(.qrRetry(http.statusCode))
+                    try await Task.sleep(for: .seconds(min(1, deadline.timeIntervalSinceNow)))
+                default:
+                    loginLog.error("QR poll failed HTTP \(http.statusCode, privacy: .public)")
+                    throw MiLoginError.http(http.statusCode)
                 }
             } catch let error as URLError where error.code == .timedOut {
+                try Task.checkCancellation()
+                await onPoll(.qrTimeout)
+                loginLog.info("QR poll timed out, continuing with the same ticket")
                 continue
             }
         }
-        let token = try await fetchServiceToken(location: scanned!.location)
+        try Task.checkCancellation()
+        loginLog.notice("QR confirmation received")
+        await onConfirmed()
+        try Task.checkCancellation()
+        let token: TokenExchange
+        do {
+            token = try await fetchServiceToken(location: scanned.location)
+        } catch {
+            if !Task.isCancelled { loginLog.error("QR token exchange failed") }
+            throw error
+        }
+        try Task.checkCancellation()
+        loginLog.notice("QR token exchange succeeded")
         var session = MiSession(
-            userId: scanned!.userId,
-            cUserId: scanned!.cUserId,
-            ssecurity: scanned!.ssecurity,
+            userId: scanned.userId,
+            cUserId: scanned.cUserId,
+            ssecurity: scanned.ssecurity,
             serviceToken: token.value,
             region: region,
             expiresAt: token.expiresAt
         )
-        session.renewalToken = token.renewalToken ?? scanned?.renewalToken
+        session.renewalToken = token.renewalToken ?? scanned.renewalToken
         return session
     }
 

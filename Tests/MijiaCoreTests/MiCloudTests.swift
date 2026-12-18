@@ -108,6 +108,47 @@ struct MiAccountLoginTests {
         #expect(MiSession(userId: scan.userId, cUserId: "", ssecurity: "", serviceToken: "").maskedUserId == "12****90")
     }
 
+    @Test("Polling surfaces permanent HTTP failures and expired tickets immediately", arguments: [403, 410, 426, 429])
+    func pollFailure(status: Int) async {
+        let transport = ScriptedTransport { _ in (status, [:], "") }
+        let url = URL(string: "https://lp.example/poll")!
+        let ticket = QRLoginTicket(qrImageURL: url, loginURL: url, longPollURL: url, timeout: 5)
+        let login = MiAccountLogin(transport: transport)
+        await #expect(throws: status == 410 ? MiLoginError.qrExpired : .http(status)) {
+            try await login.waitForScan(ticket)
+        }
+        #expect(transport.requests.count == 1)
+        #expect((transport.requests.first?.timeoutInterval ?? 99) <= 5)
+    }
+
+    @Test("A long-lived QR ticket keeps one poll open for up to a minute")
+    func longPollWindow() async {
+        let transport = ScriptedTransport { request in
+            #expect(request.timeoutInterval == 60)
+            return (410, [:], "")
+        }
+        let url = URL(string: "https://lp.example/poll")!
+        let ticket = QRLoginTicket(qrImageURL: url, loginURL: url, longPollURL: url, timeout: 300)
+        await #expect(throws: MiLoginError.qrExpired) {
+            try await MiAccountLogin(transport: transport).waitForScan(ticket)
+        }
+    }
+
+    @Test("Cancelling a confirmed QR ticket prevents token exchange")
+    func cancelConfirmedTicket() async {
+        let transport = ScriptedTransport { _ in
+            (200, [:], #"{"userId":42,"ssecurity":"c3M=","location":"https://sts.example/sts"}"#)
+        }
+        let url = URL(string: "https://lp.example/poll")!
+        let ticket = QRLoginTicket(qrImageURL: url, loginURL: url, longPollURL: url, timeout: 30)
+        let login = MiAccountLogin(transport: transport, redirectlessTransport: transport)
+        let task = Task {
+            try await login.waitForScan(ticket) { withUnsafeCurrentTask { $0?.cancel() } }
+        }
+        await #expect(throws: CancellationError.self) { try await task.value }
+        #expect(transport.requests.count == 1)
+    }
+
     @Test("Full scan flow: long-poll timeout retried, then serviceToken read from Set-Cookie")
     func waitForScanFlow() async throws {
         let polls = ScriptedTransport.Counter()
@@ -250,6 +291,7 @@ final class ScriptedTransport: MiHTTPTransport, @unchecked Sendable {
     final class Counter: @unchecked Sendable {
         private let lock = NSLock()
         private var value = 0
+        var count: Int { lock.withLock { value } }
         func increment() -> Int { lock.withLock { value += 1; return value } }
     }
 }

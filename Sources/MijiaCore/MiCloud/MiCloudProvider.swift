@@ -109,6 +109,11 @@ public actor MiCloudProvider: HomeProvider {
             guard let loaded = try sessionLoader() else { throw MiCloudError.notLoggedIn }
             session = loaded
             sessionExpiresAt = session.expiresAt
+            if let expiry = session.expiresAt {
+                logger.notice("Cloud session TTL seconds: \(Int(expiry.timeIntervalSinceNow), privacy: .public)")
+            } else {
+                logger.notice("Cloud session expiry unknown")
+            }
             try checkSessionExpiry()
         } catch {
             api = nil
@@ -397,6 +402,9 @@ public actor MiCloudProvider: HomeProvider {
         } catch MiCloudError.sessionExpired {
             report(MiCloudError.sessionExpired)
             throw MiCloudError.sessionExpired
+        } catch let error as MiCloudError where error == .http(426) || error == .upgradeRequired {
+            report(error)
+            throw error
         } catch MiCloudError.api(let code, let message) {
             if case .setLightEffect = command, code == Self.propertyUnsupportedCode {
                 effectsUnsupported.insert(record.did)

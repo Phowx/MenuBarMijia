@@ -20,6 +20,10 @@ extension HomeStore {
 
     public func startListening() {
         cancelMiSessionRenewal()
+        miRenewalPlan = activeMiSession.map(loadMiRenewalPlan) ?? MiRenewalPlan()
+        if homeBackend == .xiaomiCloud, let session = activeMiSession {
+            recordMiAuth(.session(session.expiresAt))
+        }
         hasReceivedInitialSnapshot = false
         connectionStatus = .connecting
         connectionIssue = nil
@@ -32,6 +36,7 @@ extension HomeStore {
             }
         }
         pushPollingContext()
+        scheduleMiRenewal()
     }
 
     public func waitForInitialSnapshot(timeout: Duration = .seconds(4)) async throws {
@@ -58,6 +63,10 @@ extension HomeStore {
     /// False while the Mac or display sleeps, the screen is locked, or another user is active.
     public func setSystemActive(_ active: Bool) {
         updatePollingContext { $0.systemActive = active }
+        if active {
+            pruneMiAuthDiagnostics()
+            scheduleMiRenewal()
+        }
     }
 
     public func setLowPowerMode(_ enabled: Bool) {
@@ -86,13 +95,22 @@ extension HomeStore {
     private func handleProviderEvent(_ event: HomeProviderEvent) {
         switch event {
         case .connectionIssue(let issue):
-            if issue?.recovery == .rescan, beginMiSessionRenewal() { return }
+            if issue?.recovery == .rescan, homeBackend == .xiaomiCloud {
+                if beginMiSessionRenewal() { return }
+                recordMiAuth(.expired)
+            }
+            if issue?.shouldProbeMiSession == true { probeMiSessionOnce() }
+            if issue?.requiresProtocolUpgrade == true, miAuthDiagnostics.first?.event != .upgrade {
+                recordMiAuth(.upgrade)
+            }
             connectionIssue = issue
         case .statusChanged(let status):
             if case .disconnected = status, let issue = connectionIssue,
                issue.recovery == .renewingSession || issue.recovery == .retryRenewal { return }
             if connectionStatus != status { connectionStatus = status }
             if case .connected = status {
+                // Only a complete poll ends the incident, even after swapping providers.
+                if miSessionProbeTask == nil { didProbeMiSession = false }
                 connectionIssue = nil
             } else if case .disconnected(let message) = status, homeBackend != .xiaomiCloud {
                 connectionIssue = ConnectionIssue(message: message, recovery: .retrySync)
@@ -298,6 +316,7 @@ extension HomeStore {
         }
         guard homeBackend != backend || !matches else { return }
         isShowingMiRescan = false
+        didProbeMiSession = false
         invalidateUndoContext()
 
         let previousBackend = homeBackend
@@ -323,6 +342,7 @@ extension HomeStore {
     }
 
     public func completeMiLogin(_ session: MiSession) {
+        didProbeMiSession = false
         isShowingMiRescan = false
         invalidateUndoContext()
         let saved = saveActiveMiSession(session)

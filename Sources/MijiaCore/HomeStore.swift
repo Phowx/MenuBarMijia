@@ -189,7 +189,14 @@ public final class HomeStore {
     let credentialVault: CredentialVault?
     let cloudAPIFactory: MiCloudProvider.APIFactory
     var renewMiSession: @Sendable (MiSession) async throws -> MiSession = { try await MiAccountLogin().renew($0) }
-    @ObservationIgnored var miSessionRenewalTask: Task<Void, Never>?
+    @ObservationIgnored var miDiagnosticsExpiryTask: Task<Void, Never>?
+    @ObservationIgnored var miScheduledCandidate: MiSession?
+    @ObservationIgnored var miScheduleTask: Task<Void, Never>?
+    var miRenewalPlan = MiRenewalPlan()
+    public internal(set) var miAuthDiagnostics: [MiAuthDiagnostic] = []
+    var miSessionProbeTask: Task<Void, Never>?
+    @ObservationIgnored var didProbeMiSession = false
+    var miSessionRenewalTask: Task<Void, Never>?
     @ObservationIgnored var miSessionRenewalRetryDelay: Task<Void, Never>?
     var miSessionScopeIdentifier: String? {
         didSet { syncSensorHistoryScope() }
@@ -352,6 +359,7 @@ public final class HomeStore {
             self.provider = makeHAProvider(baseURLString: savedURL, token: initialHAToken)
         }
         syncSensorHistoryScope()
+        restoreMiAuthDiagnostics()
         startListening()
         if case .success(let session) = miSessionResult {
             syncMiBridgeSession(session)
