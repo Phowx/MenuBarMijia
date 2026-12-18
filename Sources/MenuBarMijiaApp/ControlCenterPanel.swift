@@ -322,7 +322,7 @@ public struct ControlCenterPanel: View {
             Color.black.opacity(0.3).contentShape(Rectangle())
                 .onTapGesture { store.isShowingMiRescan = false }
                 .accessibilityHidden(true)
-            MiRescanCard(region: store.miSessionRegion, onCancel: {
+            MiRescanCard(region: store.miSessionRegion, store: store, onCancel: {
                 store.isShowingMiRescan = false
             }, onComplete: { session in
                 guard store.isShowingMiRescan, store.homeBackend == .xiaomiCloud else { return }

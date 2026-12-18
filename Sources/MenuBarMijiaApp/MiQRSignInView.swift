@@ -5,13 +5,14 @@ import CoreImage.CIFilterBuiltins
 import MijiaCore
 
 struct MiQRSignInView: View {
-    let region: String
+    private let store: HomeStore?
+    private let makeLogin: () -> MiAccountLogin
     let previewTicket: QRLoginTicket?
     let onCancel: () -> Void
     let onComplete: (MiSession) -> Void
 
     private enum ScanPhase: Equatable {
-        case loadingTicket
+        case loadingTicket, confirming
         case waitingForScan(ticket: QRLoginTicket, expiresAt: Date)
         case failed(String)
     }
@@ -19,8 +20,15 @@ struct MiQRSignInView: View {
     @State private var phase: ScanPhase
     @State private var attempt = 0
 
-    init(region: String, previewTicket: QRLoginTicket? = nil, onCancel: @escaping () -> Void, onComplete: @escaping (MiSession) -> Void) {
-        self.region = region
+    init(
+        region: String, store: HomeStore? = nil, previewTicket: QRLoginTicket? = nil,
+        makeLogin: (() -> MiAccountLogin)? = nil,
+        onCancel: @escaping () -> Void, onComplete: @escaping (MiSession) -> Void
+    ) {
+        self.store = store
+        self.makeLogin = makeLogin ?? {
+            MiAccountLogin(region: region, onPoll: { event in store?.recordMiAuth(event) })
+        }
         self.previewTicket = previewTicket
         self.onCancel = onCancel
         self.onComplete = onComplete
@@ -32,13 +40,17 @@ struct MiQRSignInView: View {
     }
 
     var body: some View {
-        Group {
+        // Keep the task owner alive when the ticket replaces the loading view.
+        let requestedAttempt = attempt
+        VStack(spacing: 0) {
             switch phase {
-            case .loadingTicket:
+            case .loadingTicket, .confirming:
                 HStack(spacing: 8) {
                     ProgressView()
                         .controlSize(.regular)
-                    Text(L10n.tr("正在获取小米登录二维码…", "Fetching Xiaomi QR code…"))
+                    Text(phase == .confirming
+                         ? L10n.tr("已收到扫码确认，正在登录…", "Scan confirmed. Signing in…")
+                         : L10n.tr("正在获取小米登录二维码…", "Fetching Xiaomi QR code…"))
                         .font(.system(size: DesignTokens.TypeSize.caption))
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -78,27 +90,42 @@ struct MiQRSignInView: View {
                 }
             }
         }
-        .task(id: attempt) {
-            if previewTicket == nil { await startQRLogin(attempt: attempt) }
+        .task(id: requestedAttempt) {
+            if previewTicket == nil { await startQRLogin(attempt: requestedAttempt) }
         }
     }
 
     private func startQRLogin(attempt requestedAttempt: Int) async {
+        guard !Task.isCancelled, requestedAttempt == attempt else { return }
         phase = .loadingTicket
-        let login = MiAccountLogin(region: region)
+        store?.recordMiAuth(.qrStart)
+        let login = makeLogin()
         do {
             let ticket = try await login.start()
             try Task.checkCancellation()
             guard requestedAttempt == attempt else { return }
+            store?.recordMiAuth(.qrWaiting)
             phase = .waitingForScan(ticket: ticket, expiresAt: Date().addingTimeInterval(ticket.timeout))
-            let session = try await login.waitForScan(ticket)
+            let session = try await login.waitForScan(ticket) {
+                guard !Task.isCancelled, requestedAttempt == attempt else { return }
+                store?.recordMiAuth(.qrConfirmed)
+                phase = .confirming
+            }
             try Task.checkCancellation()
             guard requestedAttempt == attempt else { return }
+            store?.recordMiAuth(.qrComplete)
             onComplete(session)
-        } catch is CancellationError {
-            return
         } catch {
-            guard !Task.isCancelled, requestedAttempt == attempt else { return }
+            guard !Task.isCancelled, requestedAttempt == attempt, !(error is CancellationError) else {
+                store?.recordMiAuth(.qrCancelled)
+                return
+            }
+            switch error {
+            case MiLoginError.qrExpired: store?.recordMiAuth(.qrExpired)
+            case MiLoginError.http(let code): store?.recordMiAuth(.http(code))
+            case is URLError: store?.recordMiAuth(.network)
+            default: store?.recordMiAuth(.qrFailed)
+            }
             phase = .failed((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
         }
     }
@@ -159,6 +186,7 @@ struct MiQRSignInView: View {
 /// Reauthentication card for the menu bar panel.
 struct MiRescanCard: View {
     let region: String
+    var store: HomeStore?
     var previewTicket: QRLoginTicket?
     let onCancel: () -> Void
     let onComplete: (MiSession) -> Void
@@ -167,7 +195,7 @@ struct MiRescanCard: View {
         VStack(spacing: 12) {
             Text(L10n.tr("重新扫码登录米家", "Sign in to Xiaomi Home again"))
                 .font(.headline)
-            MiQRSignInView(region: region, previewTicket: previewTicket, onCancel: onCancel, onComplete: onComplete)
+            MiQRSignInView(region: region, store: store, previewTicket: previewTicket, onCancel: onCancel, onComplete: onComplete)
         }
         .padding(16)
         .frame(maxWidth: 320)

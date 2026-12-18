@@ -27,6 +27,8 @@ public struct ConnectionIssue: Equatable, Sendable {
         public var requiresSignIn: Bool { self == .signIn || self == .rescan }
     }
 
+    var shouldProbeMiSession = false
+    var requiresProtocolUpgrade = false
     public var message: String
     public var recovery: Recovery
 
@@ -36,6 +38,8 @@ public struct ConnectionIssue: Equatable, Sendable {
     }
 
     init(error: any Error) {
+        requiresProtocolUpgrade = (error as? MiCloudError) == .upgradeRequired
+        shouldProbeMiSession = (error as? MiCloudError) == .http(426)
         message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         if error is CredentialStoreError {
             recovery = .retryCredentials

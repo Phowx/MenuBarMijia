@@ -65,6 +65,7 @@ extension HomeStore {
                     return
                 }
                 pendingMiSession = nil
+                noteMiAuthorization(session)
                 syncMiBridgeSession(session)
             }
             eventTask?.cancel()
@@ -98,7 +99,10 @@ extension HomeStore {
         pendingMiSession = saved ? nil : session
         activeMiSession = session
         credentialIssue = saved ? nil : Self.unsavedCredentialIssue
-        if saved { syncMiBridgeSession(session) }
+        if saved {
+            noteMiAuthorization(session)
+            syncMiBridgeSession(session)
+        }
         return saved
     }
 

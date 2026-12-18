@@ -655,7 +655,7 @@ private struct ConnectionSettingsTab: View {
                         }
                         .padding(.top, 2)
                     } else if store.homeBackend == .xiaomiCloud {
-                        MiAccountSection(store: store)
+                        MiAccountSection(store: store, showsDiagnostics: true)
                     }
                 }
 

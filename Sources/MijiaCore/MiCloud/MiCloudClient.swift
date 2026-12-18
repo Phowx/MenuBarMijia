@@ -104,6 +104,7 @@ public struct MiCameraP2PVendor: Equatable, Sendable {
 public enum MiCloudError: LocalizedError, Equatable, Sendable {
     case notLoggedIn
     case sessionExpired
+    case upgradeRequired
     case http(Int)
     case api(code: Int, message: String)
     case badResponse(String)
@@ -112,6 +113,8 @@ public enum MiCloudError: LocalizedError, Equatable, Sendable {
         switch self {
         case .notLoggedIn: return L10n.tr("请在设置中扫码登录米家账号", "Scan QR code in Settings to sign in to Xiaomi Home")
         case .sessionExpired: return L10n.tr("米家登录已过期，请重新扫码", "Xiaomi Home session expired; please scan again")
+        case .upgradeRequired: return L10n.tr("米家云要求升级通信协议（HTTP 426），请检查客户端版本。", "Xiaomi Cloud requires a protocol upgrade (HTTP 426). Check the client version.")
+        case .http(426): return L10n.tr("米家云拒绝请求（HTTP 426），请重试同步或在设置中重新扫码。", "Xiaomi Cloud declined the request (HTTP 426). Retry sync or scan again in Settings.")
         case .http(429): return L10n.tr("米家云提示请求太频繁，已放慢刷新，稍后自动重试", "Xiaomi Cloud is rate limiting; refreshing less often and retrying later")
         case .http(let code): return L10n.tr("米家云服务 HTTP \(code)", "Xiaomi Cloud HTTP \(code)")
         case .api(let code, let message): return L10n.tr("米家云指令失败 (\(code))：\(message)", "Xiaomi Cloud command failed (\(code)): \(message)")
@@ -215,6 +218,11 @@ public actor MiCloudClient: MiCloudAPI {
 
         let (body, http) = try await transport.send(req)
         do {
+            if http.statusCode == 426,
+               let upgrade = http.value(forHTTPHeaderField: "Upgrade"),
+               !upgrade.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                throw MiCloudError.upgradeRequired
+            }
             return try Self.decodeResponse(body, statusCode: http.statusCode, signedNonce: signed)
         } catch let error as MiCloudError {
             logger.error("\(path, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
@@ -278,6 +286,8 @@ public actor MiCloudClient: MiCloudAPI {
             return try await deviceListPaged()
         } catch MiCloudError.sessionExpired {
             throw MiCloudError.sessionExpired
+        } catch let error as MiCloudError where error == .upgradeRequired || error == .http(426) {
+            throw error
         } catch {
             return try await legacyDeviceList()
         }
