@@ -447,7 +447,7 @@ describe("Windows device control and undo", () => {
 });
 
 describe("Xiaomi session renewal", () => {
-  function seedRenewal(expiresAt?: number) {
+  function seedRenewal(expiresAt?: number, oldStatus = 401) {
     const cloud = cloudFixture([]);
     const settingsKey = "menumijia.windows.settings.v2";
     const { miSession, ...settings } = JSON.parse(localStorage.getItem(settingsKey)!);
@@ -473,7 +473,7 @@ describe("Xiaomi session renewal", () => {
         }
         if (url.includes("device_list")) {
           if (expiresAt === undefined && headers.Cookie?.includes("serviceToken=fixture-token")) {
-            return { status: 401, headers: {}, body: "" };
+            return { status: oldStatus, headers: {}, body: "" };
           }
           if (candidateStatus !== 200 && headers.Cookie?.includes("serviceToken=renewed-service")) {
             return { status: candidateStatus, headers: {}, body: "" };
@@ -489,6 +489,52 @@ describe("Xiaomi session renewal", () => {
       setCandidateStatus: (status: number) => { candidateStatus = status; },
     };
   }
+
+  it("keeps credentials after a failed 426 probe and continues polling", async () => {
+    const fixture = seedRenewal(undefined, 426);
+    fixture.setCandidateStatus(426);
+    const app = new MenuMijiaWindowsApp(element("#app"));
+    await waitFor(() => fixture.exchanges() === 1);
+    await app["refreshDevices"](false);
+    assert.equal(fixture.exchanges(), 1);
+    assert.equal(fixture.saved().renewalToken, "previous-account");
+    assert.ok(document.querySelector("#btn-cloud-resync"));
+  });
+
+  it("opts in per account and verifies a manual replacement", async () => {
+    const fixture = seedRenewal(Date.now() + 600000);
+    new MenuMijiaWindowsApp(element("#app"));
+    await waitFor(() => fixture.cloud.completedReads() > 0);
+    await click("#btn-settings");
+    assert.equal((element("#mi-auto") as HTMLInputElement).checked, false);
+    await click("#mi-auto");
+    await click("#mi-renew");
+    await waitFor(() => fixture.saved().serviceToken === "renewed-service");
+    assert.ok((element("#mi-auto") as HTMLInputElement).checked);
+    assert.match(textOf("#app"), /续期验证成功/);
+  });
+
+  it("backs off scheduled verification and reuses the rotated candidate", async () => {
+    const fixture = seedRenewal(Date.now() + 600000);
+    const app = new MenuMijiaWindowsApp(element("#app"));
+    await waitFor(() => fixture.cloud.completedReads() > 0);
+    const { MiRenewalPlan } = await import("../src/core/miRenewalPlan.js");
+    const session = app["settings"].miSession!;
+    const plan = new MiRenewalPlan(session);
+    plan.setEnabled(true, Date.now() - 5 * 86400000);
+    fixture.setCandidateStatus(503);
+    await app["refreshDevices"](true);
+    const retry = new MiRenewalPlan(session);
+    assert.ok(retry.next > Date.now() + 14 * 60000);
+    assert.equal(fixture.saved().renewalToken, "previous-account");
+    retry.next = Date.now();
+    retry.save();
+    fixture.setCandidateStatus(200);
+    await app["refreshDevices"](true);
+    assert.equal(fixture.saved().renewalToken, "renewed-account");
+    assert.equal(fixture.exchanges(), 1);
+    assert.ok(new MiRenewalPlan(session).next > Date.now() + 4 * 86400000);
+  });
 
   for (const knownExpiry of [true, false]) {
     it(`renews from ${knownExpiry ? "the saved expiry date at launch" : "a cloud response without a saved expiry"}`, async () => {
@@ -1257,6 +1303,10 @@ describe("Xiaomi authorization renewal", () => {
     assert.match(textOf("[data-qr-countdown]"), /30 秒/);
     await click("#btn-start-qr");
     await waitFor(() => polls.length === 2);
+    await click("#btn-settings");
+    assert.equal(document.querySelectorAll("#btn-start-qr").length, 1);
+    await click("#btn-close-settings");
+    assert.ok(document.querySelector("[data-qr-countdown]"));
 
     const scan = { status: 200, headers: {}, body: JSON.stringify({ userId: settings.miSession.userId, ssecurity: settings.miSession.ssecurity, location: "https://account.xiaomi.com/sts-renew" }) };
     polls[0]!(scan);

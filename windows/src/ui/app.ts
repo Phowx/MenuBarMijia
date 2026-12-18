@@ -1,3 +1,4 @@
+import { MiRenewalPlan } from "../core/miRenewalPlan.js";
 import { HomeAssistantClient, homeAssistantIdentity, homeAssistantOrigin, homeAssistantCommand, parseCachedHAHome } from "../core/homeAssistant.js";
 import { pinyin } from "pinyin-pro";
 import type { SynthesizedHome } from "../core/models.js";
@@ -507,6 +508,8 @@ export class MenuMijiaWindowsApp {
   private onboardingStep = 0;
   private replyBanner: ReplyBannerState | null = null;
   private cloudError: { text: string; requiresLogin: boolean } | null = null;
+  private probedSession: MiSession | null = null;
+  private pendingCandidate: MiSession | null = null;
   private miSessionRenewal: {
     readonly previous: MiSession;
     readonly controller: AbortController;
@@ -782,7 +785,6 @@ export class MenuMijiaWindowsApp {
   }
 
   private openSettingsSheet(): void {
-    this.cancelXiaomiQRLogin();
     this.activeSheet = "settings";
     invokeTauriVoid("set_pin_popover", { pin: true });
     this.render();
@@ -881,7 +883,6 @@ export class MenuMijiaWindowsApp {
           return;
         }
         if (this.activeSheet !== "none") {
-          this.cancelXiaomiQRLogin();
           this.activeSheet = "none";
           this.isRecordingHotkey = false;
           this.hotkeyNeedsHint = false;
@@ -1095,6 +1096,13 @@ export class MenuMijiaWindowsApp {
       }
     }
     if (miSessionExpiry(session) === "expired" || (silent && this.cloudError?.requiresLogin)) return;
+    if (silent && session.passToken && !this.isPollingQR) {
+      const plan = new MiRenewalPlan(session);
+      if (plan.enabled && plan.next > 0 && plan.next <= Date.now() && this.prepareMiSessionRenewal(session)) {
+        await this.renewMiCloudSession(true, "scheduled");
+        return;
+      }
+    }
     const previousPresentation = this.cloudPresentationFingerprint();
     const previousStructure = this.cloudPanelStructureFingerprint();
     const stateRevisionAtStart = this.localControlRevision;
@@ -1102,6 +1110,7 @@ export class MenuMijiaWindowsApp {
     let presentationChanged = false;
     let connectionChanged = false;
     let shouldRenew = false;
+    let probe = false;
     this.isSyncingCloud = true;
     this.lastCloudRefreshAt = Date.now();
     if (!silent) {
@@ -1183,7 +1192,8 @@ export class MenuMijiaWindowsApp {
     } catch (err) {
       if (this.syncGeneration === syncGen && !this.cloudSnapshotIsStale(session, stateRevisionAtStart)) {
         const expired = err instanceof MiCloudError && err.kind === "sessionExpired";
-        shouldRenew = expired && this.prepareMiSessionRenewal(session);
+        probe = this.prepareProbe(err, session);
+        shouldRenew = probe || expired && this.prepareMiSessionRenewal(session);
         if (!shouldRenew) {
           const msg = err instanceof Error ? err.message : String(err);
           this.cloudError = { text: t("米家云同步失败：{message}", { message: msg }), requiresLogin: expired };
@@ -1207,25 +1217,35 @@ export class MenuMijiaWindowsApp {
         }
       }
     }
-    if (shouldRenew) await this.renewMiCloudSession(silent);
+    if (shouldRenew) await this.renewMiCloudSession(silent, probe ? "probe" : "expired");
+  }
+
+  private prepareProbe(error: unknown, session: MiSession): boolean {
+    if (!(error instanceof MiCloudError && error.kind === "http" && error.code === 426) ||
+        this.probedSession === session || this.isPollingQR || this.miSessionRenewal ||
+        !this.prepareMiSessionRenewal(session)) return false;
+    this.probedSession = session;
+    return true;
   }
 
   private prepareMiSessionRenewal(previous: MiSession): boolean {
     if (!previous.passToken || this.cloudError?.requiresLogin) return false;
     if (!this.miSessionRenewal) {
       this.miSessionRenewal = {
-        previous, controller: new AbortController(), candidate: null, retryAt: 0, retryDelayMs: 30_000,
+        previous, controller: new AbortController(), candidate: this.pendingCandidate && miSessionExpiry(this.pendingCandidate) !== "expired" ? this.pendingCandidate : null, retryAt: 0, retryDelayMs: 30_000,
       };
     }
     return this.miSessionRenewal.previous === previous;
   }
 
-  private async renewMiCloudSession(silent: boolean): Promise<void> {
+  private async renewMiCloudSession(silent: boolean, reason: "expired" | "manual" | "scheduled" | "probe" = "expired"): Promise<void> {
     const attempt = this.miSessionRenewal;
     if (!attempt || this.isSyncingCloud || this.isPollingQR || (silent && Date.now() < attempt.retryAt)) return;
     const generation = ++this.syncGeneration;
     this.isSyncingCloud = true;
     this.lastCloudRefreshAt = Date.now();
+    const previousError = this.cloudError;
+    new MiRenewalPlan(attempt.previous).record(reason);
     this.cloudError = { text: t("正在续期米家授权…"), requiresLogin: false };
     this.queueBackgroundRender();
 
@@ -1235,10 +1255,16 @@ export class MenuMijiaWindowsApp {
       const candidate = attempt.candidate ?? await login.renew(attempt.previous, attempt.controller.signal);
       if (this.miSessionRenewal !== attempt) return;
       // Retain a rotated passToken if the verification fails with a transient network error.
+      if (candidate.userId !== attempt.previous.userId || candidate.region !== attempt.previous.region ||
+          !candidate.serviceToken || candidate.serviceToken === attempt.previous.serviceToken ||
+          miSessionExpiry(candidate) === "expired") throw new MiCloudError("badResponse", "Invalid replacement");
       attempt.candidate = candidate;
       await new MiCloudClient(candidate, this.transport).deviceList();
       if (this.miSessionRenewal !== attempt) return;
 
+      this.pendingCandidate = null;
+      this.probedSession = reason === "probe" ? candidate : null;
+      new MiRenewalPlan(candidate).record("verified");
       this.settings.miSession = candidate;
       this.miSessionRenewal = null;
       this.cloudError = null;
@@ -1246,7 +1272,23 @@ export class MenuMijiaWindowsApp {
       renewedSession = true;
     } catch (error) {
       if (this.miSessionRenewal !== attempt) return;
-      if (error instanceof MiSessionRenewalRejected || error instanceof MiCloudError && error.kind === "sessionExpired") {
+      const plan = new MiRenewalPlan(attempt.previous);
+      const rejected = error instanceof MiSessionRenewalRejected || error instanceof MiCloudError && error.kind === "sessionExpired";
+      const pause = rejected || error instanceof MiCloudError && error.kind === "http" && error.code === 426;
+      plan.record("failed");
+      if (reason !== "expired") {
+        this.miSessionRenewal = null;
+        this.cloudError = previousError;
+        if (pause) this.pendingCandidate = null;
+        if (reason === "scheduled" && plan.enabled) {
+          if (pause) plan.record("paused");
+          else {
+            this.pendingCandidate = attempt.candidate;
+            plan.retry();
+          }
+        }
+      } else if (rejected) {
+        this.pendingCandidate = null;
         this.settings.miSession = sessionWithoutPassToken(attempt.previous);
         this.miSessionRenewal = null;
         this.cloudError = { text: t("米家登录已过期，请重新扫码"), requiresLogin: true };
@@ -1263,6 +1305,7 @@ export class MenuMijiaWindowsApp {
       }
     }
     if (renewedSession) await this.refreshDevices(silent);
+    if (reason === "manual" && this.activeSheet === "settings") this.render();
   }
 
   private async refreshHADevices(silent = false): Promise<void> {
@@ -1716,6 +1759,8 @@ export class MenuMijiaWindowsApp {
   }
 
   private invalidateSourceControl(): void {
+    this.pendingCandidate = null;
+    this.probedSession = null;
     this.miSessionRenewal?.controller.abort();
     this.miSessionRenewal = null;
     this.sourceRevision += 1;
@@ -1947,6 +1992,8 @@ export class MenuMijiaWindowsApp {
         await client.action(mapped.call);
       }
     } catch (error) {
+      if (sourceRevision === this.sourceRevision && this.settings.miSession === session &&
+          !this.isSyncingCloud && this.prepareProbe(error, session)) void this.renewMiCloudSession(true, "probe");
       if (error instanceof MiCloudError && error.kind === "sessionExpired" && sourceRevision === this.sourceRevision
         && this.settings.miSession === session && this.prepareMiSessionRenewal(session)) {
         void this.renewMiCloudSession(true);
@@ -1997,6 +2044,9 @@ export class MenuMijiaWindowsApp {
 
       const session = await login.waitForScan(ticket, attempt.signal);
       if (this.qrAttempt !== attempt) return;
+      await new MiCloudClient(session, this.transport).deviceList();
+      if (this.qrAttempt !== attempt) return;
+      new MiRenewalPlan(session).record("qr");
       const retainDevices = this.settings.connectionMode === "xiaomiCloud" && previous?.userId === session.userId && previous.region === session.region;
       this.invalidateSourceControl();
       this.settings.miSession = session;
@@ -2321,7 +2371,7 @@ export class MenuMijiaWindowsApp {
         <div class="cc-divider"></div>
 
         <main class="cc-scroll-area">
-          ${this.isRenewingMiSession ? `<section class="cc-feedback-card cc-renewal-card" aria-label="${t("续签米家授权")}">${this.renderQRForm()}</section>` : ""}
+          ${(this.isRenewingMiSession || this.isPollingQR) && this.activeSheet === "none" ? `<section class="cc-feedback-card cc-renewal-card" aria-label="${t("续签米家授权")}">${this.renderQRForm()}</section>` : ""}
           ${this.renderDeviceGrid()}
         </main>
 
@@ -3549,6 +3599,30 @@ export class MenuMijiaWindowsApp {
     `;
   }
 
+  private renderRenewalSettings(session: MiSession): string {
+    const plan = new MiRenewalPlan(session);
+    const labels = {
+      manual: t("手动续期"), scheduled: t("定时续期"), probe: t("探测 HTTP 426"),
+      expired: t("过期续期"), verified: t("续期验证成功"), failed: t("续期失败"),
+      paused: t("定时续期已暂停"), qr: t("扫码验证成功"),
+    };
+    const rows = plan.history.reverse().map(([time, event]) =>
+      this.escapeHtml(new Date(time).toLocaleString() + " · " + labels[event]));
+    return `<div class="cc-field">
+      ${session.passToken ? `<label class="cc-checkbox"><input type="checkbox" id="mi-auto" ${plan.enabled ? "checked" : ""}>
+        ${t("每 5 天自动续期")}</label>
+        ${plan.enabled && !plan.next ? t("定时续期已暂停") : ""}
+        ${plan.enabled && plan.next ? `<p class="cc-field-hint">${t("下次续期")} · ${new Date(plan.next).toLocaleString()}</p>` : ""}
+        <button class="cc-btn-secondary" id="mi-renew" ${this.isPollingQR || this.miSessionRenewal ? "disabled" : ""}>${t("手动续期")}</button>`
+        : t("重新扫码后可用")}
+      <p class="cc-field-hint" role="status">${rows[0] ?? ""}</p>
+      <details><summary>${t("登录诊断（近 30 天）")}</summary>
+        <p class="cc-field-hint">${rows.join("<br>")}</p>
+        <button class="cc-inline-pill" id="mi-clear">${t("清除记录")}</button>
+      </details>
+    </div>`;
+  }
+
   private renderSettingsModal(): string {
     const hiddenIds = new Set(this.hiddenDeviceIds);
     const hiddenDevices = withAliases(this.layout, this.devices.filter((device) => hiddenIds.has(device.id)));
@@ -3718,6 +3792,7 @@ export class MenuMijiaWindowsApp {
             <p class="cc-field-hint">当前选择：${this.escapeHtml(miCloudRegionLabel(this.settings.miCloudRegion))}。切换后请重新扫码登录该地区的米家账号；已登录会话仍使用登录时的地区。</p>
           </div>
 
+          ${this.settings.miSession ? this.renderRenewalSettings(this.settings.miSession) : ""}
           ${this.renderQRForm(this.settings.miSession ? t("切换/重新扫码 (已登录 {user})", { user: maskedMiUserId(this.settings.miSession.userId) }) : undefined)}
 
           <div class="cc-field">
@@ -3760,6 +3835,28 @@ export class MenuMijiaWindowsApp {
       });
     });
     this.root.querySelector("#btn-retry-credentials")?.addEventListener("click", () => this.retryCredentials());
+    this.root.querySelector("#mi-renew")?.addEventListener("click", () => {
+      const session = this.settings.miSession;
+      if (session && !this.isPollingQR && !this.isSyncingCloud && this.prepareMiSessionRenewal(session)) {
+        void this.renewMiCloudSession(true, "manual");
+        this.render();
+      }
+    });
+    this.root.querySelector<HTMLInputElement>("#mi-auto")?.addEventListener("change", (event) => {
+      const session = this.settings.miSession;
+      if (!session) return;
+      const enabled = (event.currentTarget as HTMLInputElement).checked;
+      new MiRenewalPlan(session).setEnabled(enabled);
+      if (!enabled) this.pendingCandidate = null;
+      this.render();
+    });
+    this.root.querySelector("#mi-clear")?.addEventListener("click", () => {
+      if (!this.settings.miSession) return;
+      const plan = new MiRenewalPlan(this.settings.miSession);
+      plan.history = [];
+      plan.save();
+      this.render();
+    });
     this.root.querySelector("#btn-cloud-resync")?.addEventListener("click", () => { void this.refreshDevices(false); });
     this.root.querySelector("#btn-cloud-rescan")?.addEventListener("click", () => {
       this.isRenewingMiSession = true;
@@ -4420,7 +4517,6 @@ export class MenuMijiaWindowsApp {
     });
 
     const closeOnboarding = () => {
-      this.cancelXiaomiQRLogin();
       this.settings.hasCompletedOnboarding = true;
       this.saveSettings();
       this.activeSheet = "none";
@@ -4430,12 +4526,10 @@ export class MenuMijiaWindowsApp {
 
     this.root.querySelector("#btn-close-onboarding")?.addEventListener("click", closeOnboarding);
     this.root.querySelector("#btn-setup-ha")?.addEventListener("click", () => {
-      this.cancelXiaomiQRLogin();
       this.openSettingsSheet();
     });
 
     this.root.querySelector("#btn-close-settings")?.addEventListener("click", () => {
-      this.cancelXiaomiQRLogin();
       this.activeSheet = "none";
       this.isRecordingHotkey = false;
       this.hotkeyNeedsHint = false;
