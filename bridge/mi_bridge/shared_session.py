@@ -1,11 +1,17 @@
 """Read the service credentials supplied by MenuBarMijia for this bridge."""
 
 import json
+import logging
 import os
 import stat
+import tempfile
 import time
+import uuid
+from pathlib import Path
 
 from .errors import DeviceError
+
+LOG = logging.getLogger(__name__)
 
 
 def read_app_session(directory, region):
@@ -29,3 +35,43 @@ def read_app_session(directory, region):
     if isinstance(expiry, (int, float)) and expiry <= time.time():
         raise DeviceError("MenuBarMijia 的米家授权已过期，请在主程序重新扫码")
     return session
+
+
+class BridgeRecoveryHint:
+    """One HTTP worker per Cloud. Report only consecutive ambiguous read failures."""
+
+    def __init__(self, directory):
+        self.directory = directory
+        self.previous = None
+        self.next_hint = 0
+
+    def observe(self, generation, status, upgrade=False):
+        try:
+            current = str(uuid.UUID(generation)).upper() if generation else None
+        except (TypeError, ValueError, AttributeError):
+            current = None
+        if status != 426 or upgrade or not current:
+            if self.previous:
+                try:
+                    (self.directory / "app-cloud-426").unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self.previous = None
+            return
+        if current != self.previous:
+            self.previous = current
+            self.next_hint = 0
+            return
+        now = time.monotonic()
+        if now < self.next_hint:
+            return
+        self.next_hint = now + 300
+        try:
+            with tempfile.TemporaryDirectory(dir=self.directory) as staging:
+                temporary = Path(staging) / "hint"
+                temporary.write_bytes(current.encode("ascii"))
+                temporary.chmod(0o600)
+                temporary.replace(self.directory / "app-cloud-426")
+            LOG.info("桥接连续收到 HTTP 426，已请求主程序核实")
+        except OSError:
+            LOG.warning("无法通知主程序核实 HTTP 426")

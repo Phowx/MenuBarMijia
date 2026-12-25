@@ -5,6 +5,8 @@ private let sessionLog = Logger(subsystem: "com.jryang1997.MenuBarMijia", catego
 
 extension HomeStore {
     func cancelMiSessionRenewal() {
+        bridgeRefreshTask?.cancel()
+        bridgeRefreshTask = nil
         miScheduledCandidate = nil
         miScheduleTask?.cancel()
         miScheduleTask = nil

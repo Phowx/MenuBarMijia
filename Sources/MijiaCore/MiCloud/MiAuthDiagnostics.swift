@@ -7,7 +7,7 @@ public struct MiAuthDiagnostic: Identifiable, Sendable, Codable {
     public let event: Event
 
     public enum Event: Equatable, Sendable, Codable {
-        case scheduled, scheduleEnabled, scheduleDisabled, schedulePaused
+        case bridgeCheck, scheduled, scheduleEnabled, scheduleDisabled, schedulePaused
         case session(Date?), manual, automatic, probe, unavailable, verifying, saved, unsaved
         case failed, expired, rejected, invalid, network, retry(Int), http(Int), upgrade, cancelled
         case qrStart, qrWaiting, qrTimeout, qrRetry(Int), qrConfirmed, qrComplete, qrExpired, qrCancelled, qrFailed
@@ -24,6 +24,7 @@ public struct MiAuthDiagnostic: Identifiable, Sendable, Codable {
             case .schedulePaused: return L10n.tr("主动续期已暂停，请检查授权或客户端版本", "Scheduled renewal paused. Check sign-in or client version")
             case .manual: return L10n.tr("开始手动续期", "Manual renewal started")
             case .automatic: return L10n.tr("授权已失效，开始自动续期", "Session expired. Renewing automatically")
+            case .bridgeCheck: return L10n.tr("桥接连续收到 HTTP 426，正在核实", "Checking repeated HTTP 426 responses from the bridge")
             case .probe: return L10n.tr("HTTP 426，尝试续期一次", "HTTP 426. Trying renewal once")
             case .unavailable: return L10n.tr("HTTP 426，缺少续期凭据", "HTTP 426. No renewal credential")
             case .verifying: return L10n.tr("正在读取设备列表以验证新授权", "Verifying new session with the device list")

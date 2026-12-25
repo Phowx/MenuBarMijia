@@ -133,6 +133,90 @@ struct CloudRecoveryTests {
         #expect(!ConnectionIssue(error: MiCloudError.upgradeRequired).shouldProbeMiSession)
     }
 
+    @Test("A bridge hint wakes a paused provider once and only a confirmed 426 renews",
+          arguments: [true, false])
+    func bridgeWhileLocked(rejected: Bool) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let source = directory.appendingPathComponent("mi_bridge")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        try Data().write(to: source.appendingPathComponent("shared_session.py"))
+        let share = MiBridgeSessionShare(directory: directory)
+        var original = session
+        original.renewalToken = "account-fixture"
+        try share.enable(with: original)
+        let exported = try JSONDecoder().decode(MiBridgeSessionShare.Session.self, from: Data(contentsOf: share.sessionFile))
+        let generation = try #require(exported.generation)
+        let suite = "test.bridge-426.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(HomeBackend.xiaomiCloud.rawValue, forKey: "home_backend")
+        let vault = CredentialVault(storage: MemoryVaultStorage().storage)
+        #expect(MiSessionStore.save(original, defaults: defaults, vault: vault))
+        let api = RecoveryAPI()
+        let replacement = RecoveryAPI()
+        let store = HomeStore(defaultsSuiteName: suite, credentialVault: vault, cloudAPIFactory: {
+            $0.serviceToken == "replacement" ? replacement : api
+        })
+        defer {
+            store.bridgeHintObserver = nil
+            store.cancelMiSessionRenewal()
+            store.eventTask?.cancel()
+            store.shutdownCurrentProvider()
+        }
+        let calls = ScriptedTransport.Counter()
+        store.renewMiSession = { old in
+            _ = calls.increment()
+            var new = old
+            new.serviceToken = "replacement"
+            return new
+        }
+        #expect(await wait { store.connectionStatus.isConnected })
+        store.setSystemActive(false)
+        await store.pollingContextSync?.value
+        store.setMiProactiveRenewal(true)
+        if rejected { await api.fail(.devices, with: .http(426)) }
+        store.observeBridgeHints(share)
+        func notify(_ id: UUID) throws {
+            let bridge = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+                .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("bridge")
+            let process = Process()
+            process.currentDirectoryURL = bridge
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            process.arguments = ["-B", "-c", """
+                import sys
+                from pathlib import Path
+                from mi_bridge.shared_session import BridgeRecoveryHint
+                hint = BridgeRecoveryHint(Path(sys.argv[1]))
+                hint.observe(sys.argv[2], 426)
+                hint.observe(sys.argv[2], 426)
+                """, directory.path, id.uuidString]
+            try process.run()
+            process.waitUntilExit()
+            #expect(process.terminationStatus == 0)
+        }
+        try notify(UUID())
+        #expect(!share.hasRecentHint(for: original))
+        try notify(generation)
+        #expect(!share.hasRecentHint(for: original, now: Date().addingTimeInterval(180)))
+        #expect(await wait {
+            store.lastBridgeRefresh != nil && store.bridgeRefreshTask == nil &&
+                (!rejected || store.activeMiSession?.serviceToken == "replacement")
+        })
+        try notify(generation)
+        store.checkBridgeHint(share)
+        #expect(await api.discoveryCalls == 2)
+        #expect(calls.count == (rejected ? 1 : 0))
+        #expect(store.miProactiveRenewalEnabled)
+        #expect(!store.pollingContext.systemActive)
+        #expect(store.miAuthDiagnostics.filter { $0.event == .bridgeCheck }.count == 1)
+        try share.synchronize(with: store.activeMiSession)
+        #expect(share.hasRecentHint(for: original) == !rejected)
+        try share.disable()
+        #expect(!share.hasRecentHint(for: original))
+    }
+
     @Test("Ambiguous HTTP 426 probes once and only persists a verified replacement",
           arguments: ["success", "rejected", "persistent", "noCredential", "rooms"])
     func probe426(scenario: String) async throws {

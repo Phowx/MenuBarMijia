@@ -3,6 +3,8 @@ import Foundation
 /// The launch agent needs its own copy of the current service credentials while the app is closed.
 struct MiBridgeSessionShare {
     struct Session: Codable, Equatable {
+        // A random ID binds a bridge hint to one export without exposing credentials.
+        var generation: UUID?
         let scope: String
         let region: String
         var userId: String?
@@ -10,7 +12,8 @@ struct MiBridgeSessionShare {
         var ssecurity: String?
         var expiresAt: TimeInterval?
 
-        init(_ session: MiSession) {
+        init(_ session: MiSession, generation: UUID = UUID()) {
+            self.generation = generation
             scope = session.historyScopeIdentifier
             region = session.region.lowercased()
             userId = session.userId
@@ -65,8 +68,8 @@ struct MiBridgeSessionShare {
         guard isEnabled else { return }
         var stored = try JSONDecoder().decode(Session.self, from: Data(contentsOf: sessionFile))
         if let session, session.historyScopeIdentifier == stored.scope {
-            let updated = Session(session)
-            if updated != stored { try write(updated) }
+            if let id = stored.generation, stored == Session(session, generation: id) { return }
+            try write(Session(session))
             return
         }
         // Keep the binding after sign-out so the bridge does not silently use a legacy session.
@@ -115,6 +118,7 @@ extension HomeStore {
         } else {
             try share.disable()
         }
+        observeBridgeHints(share)
         miBridgeSessionShareError = nil
     }
 
@@ -122,6 +126,7 @@ extension HomeStore {
         guard !isTestEnvironment else { return }
         do {
             try MiBridgeSessionShare.installed.synchronize(with: session)
+            observeBridgeHints(.installed)
             miBridgeSessionShareError = nil
         } catch {
             miBridgeSessionShareError = error.localizedDescription

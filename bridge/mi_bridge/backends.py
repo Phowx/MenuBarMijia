@@ -11,7 +11,7 @@ import requests
 from micloud import miutils
 
 from .errors import DeviceError
-from .shared_session import read_app_session
+from .shared_session import BridgeRecoveryHint, read_app_session
 from vendor.mini_miio import AsyncMiIO
 
 LOG = logging.getLogger(__name__)
@@ -194,6 +194,7 @@ class Cloud:
         self.region = region
         self.session_path = session_path
         self.app_session_dir = app_session_dir
+        self.recovery_hint = BridgeRecoveryHint(app_session_dir)
         self.lock = asyncio.Lock()
         self.reads_allowed = asyncio.Event()
         self.reads_allowed.set()
@@ -208,6 +209,7 @@ class Cloud:
             document = None
             if self.app_session_dir is not None:
                 document = read_app_session(self.app_session_dir, self.region)
+            generation = document.get("generation") if document else None
             if document is None:
                 document = json.loads(self.session_path.read_text(encoding="utf-8"))
             if not isinstance(document, dict):
@@ -225,12 +227,12 @@ class Cloud:
                 raise ValueError()
             if not base64.b64decode(security, validate=True):
                 raise ValueError()
-            return str(uid), token, security, credentials.get("clientId")
+            return str(uid), token, security, credentials.get("clientId"), generation
         except (OSError, ValueError, TypeError, KeyError):
             raise DeviceError("米家云会话缺失或格式无效，请检查 cloud.session_file") from None
 
     def _post(self, endpoint, data):
-        uid, token, security, client_id = self._credentials()
+        uid, token, security, client_id, generation = self._credentials()
         url = self.url + endpoint
         nonce = miutils.gen_nonce()
         signed_nonce = miutils.signed_nonce(security, nonce)
@@ -261,6 +263,9 @@ class Cloud:
         except requests.RequestException:
             self._close_session()
             raise DeviceError("米家云连接失败或超时") from None
+        if endpoint == "miotspec/prop/get":
+            upgrade = response.status_code == 426 and bool(response.headers.get("Upgrade", "").strip())
+            self.recovery_hint.observe(generation, response.status_code, upgrade)
         if response.status_code in {401, 403}:
             raise DeviceError("米家云会话已失效或权限不足，请重新扫码并检查区服")
         if response.status_code != 200:

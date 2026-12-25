@@ -184,6 +184,9 @@ public final class HomeStore {
     public internal(set) var miSessionMaskedUserId: String?
     var activeMiSession: MiSession?
     public internal(set) var miBridgeSessionShareError: String?
+    @ObservationIgnored var bridgeHintObserver: BridgeHintObserver?
+    @ObservationIgnored var bridgeRefreshTask: Task<Void, Never>?
+    @ObservationIgnored var lastBridgeRefresh: ContinuousClock.Instant?
     var pendingMiSession: MiSession?
     var pendingHAToken: String?
     let credentialVault: CredentialVault?

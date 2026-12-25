@@ -546,6 +546,54 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
         finally:
             transport.close()
 
+    def test_only_repeated_shared_read_426_signals_and_never_replays(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            shared = path / "app-cloud-session.json"
+            hint = path / "app-cloud-426"
+            generation = "12345678-1234-4321-ABCD-123456789ABC"
+            credentials = {"userId": "123", "serviceToken": "fixture", "region": "cn",
+                           "ssecurity": base64.b64encode(b"s" * 16).decode()}
+            legacy = path / "legacy.json"
+            legacy.write_text(json.dumps(credentials))
+            cloud = Cloud("cn", legacy, app_session_dir=path)
+            session = miutils.get_session()
+            response = Mock(status_code=426, headers={})
+
+            def fail(action="get"):
+                with self.assertRaisesRegex(DeviceError, "HTTP 426"):
+                    cloud._post("miotspec/prop/" + action, {})
+
+            with (patch("mi_bridge.backends.miutils.get_session", return_value=session),
+                  patch.object(session, "post", return_value=response) as post):
+                fail()
+                fail()
+                self.assertFalse(hint.exists())
+                shared.write_text(json.dumps({**credentials, "generation": generation}))
+                shared.chmod(0o600)
+                fail("set")
+                fail("set")
+                fail()
+                response.headers = {"Upgrade": "HTTP/3"}
+                fail()
+                response.headers = {}
+                fail()
+                self.assertFalse(hint.exists())
+                fail()
+                self.assertEqual(hint.read_text(), generation)
+                self.assertEqual(hint.stat().st_mode & 0o777, 0o600)
+                hint.unlink()
+                fail()
+                self.assertFalse(hint.exists())
+                cloud.recovery_hint.next_hint = 0
+                fail()
+                self.assertTrue(hint.exists())
+                response.status_code = 200
+                response.json.return_value = {"code": 0, "result": []}
+                cloud._post("miotspec/prop/get", {})
+                self.assertFalse(hint.exists())
+                self.assertEqual(post.call_count, 11)
+
     def test_app_cloud_session_replaces_live_credentials_without_using_legacy_after_logout(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
