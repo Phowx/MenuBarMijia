@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import requests
 from micloud import miutils
 
-from .errors import DeviceError
+from .errors import DeviceError, NetworkError, RejectedError, UnconfirmedWriteError
 from .shared_session import BridgeRecoveryHint, read_app_session
 from vendor.mini_miio import AsyncMiIO
 
@@ -32,10 +32,11 @@ class Property:
 
 def results_by_property(rows, properties, *, write=False):
     if not isinstance(rows, list):
-        raise DeviceError("MIoT 返回格式无效")
+        raise RejectedError("MIoT 返回格式无效")
     expected = set(properties)
     result = {}
     rejected = []
+    codes = []
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -53,8 +54,13 @@ def results_by_property(rows, properties, *, write=False):
             result[prop] = None
         else:
             rejected.append(f"{prop.siid}.{prop.piid}: {code}")
+            if type(code) is int:
+                codes.append(code)
     if write and result.keys() != expected:
-        raise DeviceError("MIoT 写入未获确认" + ("（" + ", ".join(rejected) + "）" if rejected else ""))
+        raise UnconfirmedWriteError(
+            "MIoT 写入未获确认" + ("（" + ", ".join(rejected) + "）" if rejected else ""),
+            codes=codes,
+        )
     if not write and not result:
         raise DeviceError("MIoT 属性不可读" + ("（" + ", ".join(rejected) + "）" if rejected else ""))
     return result
@@ -101,7 +107,7 @@ class PropertyPoller:
             try:
                 rows = await self.fetch(list(params.values()))
                 if not isinstance(rows, list):
-                    raise DeviceError("MIoT 返回格式无效")
+                    raise RejectedError("MIoT 返回格式无效")
                 by_key = {
                     property_key(row): row for row in rows
                     if isinstance(row, dict) and isinstance(row.get("did"), str)
@@ -229,7 +235,7 @@ class Cloud:
                 raise ValueError()
             return str(uid), token, security, credentials.get("clientId"), generation
         except (OSError, ValueError, TypeError, KeyError):
-            raise DeviceError("米家云会话缺失或格式无效，请检查 cloud.session_file") from None
+            raise RejectedError("米家云会话缺失或格式无效，请检查 cloud.session_file") from None
 
     def _post(self, endpoint, data):
         uid, token, security, client_id, generation = self._credentials()
@@ -262,14 +268,17 @@ class Cloud:
             )
         except requests.RequestException:
             self._close_session()
-            raise DeviceError("米家云连接失败或超时") from None
+            raise NetworkError("米家云连接失败或超时") from None
         if endpoint == "miotspec/prop/get":
             upgrade = response.status_code == 426 and bool(response.headers.get("Upgrade", "").strip())
             self.recovery_hint.observe(generation, response.status_code, upgrade)
         if response.status_code in {401, 403}:
-            raise DeviceError("米家云会话已失效或权限不足，请重新扫码并检查区服")
+            raise RejectedError(
+                "米家云会话已失效或权限不足，请重新扫码并检查区服",
+                codes=(response.status_code,),
+            )
         if response.status_code != 200:
-            raise DeviceError(f"米家云 HTTP {response.status_code}")
+            raise RejectedError(f"米家云 HTTP {response.status_code}", codes=(response.status_code,))
         try:
             try:
                 payload = response.json()
@@ -277,11 +286,11 @@ class Cloud:
                 payload = json.loads(miutils.decrypt_rc4(signed_nonce, response.text))
             code = payload["code"]
         except (ValueError, KeyError, TypeError):
-            raise DeviceError("无法解码米家云返回数据") from None
+            raise RejectedError("无法解码米家云返回数据") from None
         if code in {2, 3}:
-            raise DeviceError("米家云会话已失效，请重新扫码")
+            raise RejectedError("米家云会话已失效，请重新扫码", codes=(code,))
         if code != 0:
-            raise DeviceError(f"米家云 API 错误码 {code}")
+            raise RejectedError(f"米家云 API 错误码 {code}", codes=(code,))
         return payload.get("result")
 
     async def request(self, endpoint, data, *, priority=False):
@@ -305,7 +314,7 @@ class Cloud:
 
     async def _run_request(self, endpoint, data):
         if self.closed:
-            raise DeviceError("米家云连接已关闭")
+            raise RejectedError("米家云连接已关闭")
         request = asyncio.create_task(asyncio.to_thread(self._post, endpoint, data))
         try:
             return await asyncio.shield(request)

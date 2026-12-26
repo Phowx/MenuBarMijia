@@ -3,8 +3,10 @@
 import asyncio
 import json
 import logging
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from functools import partial
 
 from pyhap.accessory import Accessory
@@ -13,6 +15,7 @@ from pyhap.const import (
 )
 
 from .backends import CloudDevice, DeviceError, LanDevice
+from .errors import NetworkError, RejectedError, UnconfirmedWriteError
 from .management import write_private
 
 LOG = logging.getLogger(__name__)
@@ -21,6 +24,25 @@ HAP_ACTIVITY = {"idle": 0, "heat": 1, "cool": 2}
 # A cloud write can be acknowledged before its state becomes visible to reads.
 WRITE_READBACK_DELAYS = (0, .3, .6, 1, 1.5, 2)
 CLOUD_CONFIRMED_CHARACTERISTICS = {"On", "Brightness", "ColorTemperature"}
+CONTROL_KINDS = {"light", "switch"}
+
+
+def uncertain_write_error(error):
+    return isinstance(error, (UnconfirmedWriteError, NetworkError, TimeoutError))
+
+
+def error_summary(error):
+    if isinstance(error, DeviceError):
+        return error.safe_summary()
+    if isinstance(error, TimeoutError):
+        return "请求超时"
+    return "设备操作失败"
+
+
+def value_text(value):
+    if isinstance(value, bool):
+        return f"{value}（{'开' if value else '关'}）"
+    return str(value)
 
 
 @dataclass
@@ -30,6 +52,17 @@ class Binding:
     write: Callable | None = None
     options: dict | None = None
     service: str | None = None
+
+
+@dataclass
+class CommandTrace:
+    received_at: str
+    received_mono: float
+    sequence: int
+    name: str
+    target: object
+    write_unconfirmed: bool = False
+    write_error: str | None = None
 
 
 def bool_value(value):
@@ -225,6 +258,19 @@ class MiotAccessory(Accessory):
             except OSError:
                 LOG.warning("%s：无法保存上次接受的开关指令", self.display_name)
 
+    def _log_control(self, command, result, *, actual=None, attempts=0,
+                     queue_ms=0.0, write_ms=0.0, readback_ms=0.0, reason=None):
+        total_ms = (time.monotonic() - command.received_mono) * 1000
+        extra = f" 原因={reason}" if reason else ""
+        LOG.info(
+            "%s：控制 接收时间=%s 序号=%d 属性=%s 目标=%s 结果=%s 实际=%s "
+            "排队=%.0fms 写请求=%.0fms 回读=%.0fms 总计=%.0fms 回读次数=%d%s",
+            self.display_name, command.received_at, command.sequence, command.name,
+            value_text(command.target), result,
+            value_text(actual) if actual is not None else "-",
+            queue_ms, write_ms, readback_ms, total_ms, attempts, extra,
+        )
+
     def queue_write(self, binding, value):
         char = self.characteristics[binding.name]
         previous = self.confirmed.get(binding.name, char.value)
@@ -242,8 +288,17 @@ class MiotAccessory(Accessory):
         if not changes:
             return
         self.write_revision += 1
+        sequence = self.write_revision
         self.new_write.set()
-        task = asyncio.create_task(self.write(binding, changes, self.write_revision))
+        command = None
+        if (isinstance(self.backend, CloudDevice)
+                and self.spec.kind in CONTROL_KINDS
+                and binding.name in CLOUD_CONFIRMED_CHARACTERISTICS):
+            command = CommandTrace(
+                datetime.now().astimezone().isoformat(timespec="milliseconds"),
+                time.monotonic(), sequence, binding.name, binding.read(changes),
+            )
+        task = asyncio.create_task(self.write(binding, changes, sequence, command))
         self.pending.add(task)
         task.add_done_callback(self.pending.discard)
 
@@ -309,10 +364,11 @@ class MiotAccessory(Accessory):
         characteristic.set_value(value, should_notify=False)
         self.publish(value, characteristic, immediate=True)
 
-    async def _confirm_cloud_write(self, revision):
+    async def _confirm_cloud_write(self, revision, command=None):
         self.new_write.clear()
         last_values = None
         last_error = None
+        attempts = 0
         for delay in WRITE_READBACK_DELAYS:
             if delay:
                 try:
@@ -320,47 +376,79 @@ class MiotAccessory(Accessory):
                 except TimeoutError:
                     pass
             if revision != self.write_revision:
-                return None
+                return None, attempts, last_error
+            attempts += 1
             try:
                 values = await self.backend.read_after_write(self.spec.readable_properties.values())
-            except DeviceError as error:
-                last_error = str(error)
+            except (DeviceError, TimeoutError) as error:
+                last_error = error_summary(error)
+                if command is not None and isinstance(error, RejectedError):
+                    break
                 continue
             if revision != self.write_revision:
-                return None
+                return None, attempts, last_error
             last_values = values
             try:
                 if all(binding.read(values) == target for binding, target in self.write_targets.values()):
                     break
             except (KeyError, ValueError, TypeError):
                 continue
-        # Keep the accessory writable while an acknowledged command is being confirmed.
+        # Keep the accessory writable while a command is being confirmed by readback.
         if revision == self.write_revision:
             self._record_read_error(last_error if last_values is None else None)
-        return last_values
+        return last_values, attempts, last_error
 
-    async def write(self, binding, changes, revision):
+    async def write(self, binding, changes, revision, command):
         name = binding.name
         cloud = isinstance(self.backend, CloudDevice)
+        in_scope = cloud and self.spec.kind in CONTROL_KINDS and name in CLOUD_CONFIRMED_CHARACTERISTICS
         immediate = cloud and name in CLOUD_CONFIRMED_CHARACTERISTICS and self.spec.kind not in {
             "momentary_switch", "paired_switch",
         }
         async with self.lock:
+            queue_ms = (time.monotonic() - command.received_mono) * 1000 if command else 0.0
             self.write_targets.pop(name, None)
+            write_rejected = False
+
+            def finish(result, *, actual=None, attempts=0, readback_ms=0.0, reason=None):
+                if command is not None:
+                    self._log_control(
+                        command, result, actual=actual, attempts=attempts,
+                        queue_ms=queue_ms, write_ms=write_ms, readback_ms=readback_ms,
+                        reason=reason,
+                    )
+
+            request_started = time.monotonic()
             try:
                 await self.backend.write(changes)
+            except (DeviceError, TimeoutError) as exc:
+                if isinstance(exc, TimeoutError) and not in_scope:
+                    raise
+                write_ms = (time.monotonic() - request_started) * 1000
+                if command is not None:
+                    command.write_error = error_summary(exc)
+                if in_scope and uncertain_write_error(exc):
+                    if command is not None:
+                        command.write_unconfirmed = True
+                        self.write_targets[name] = (binding, command.target)
+                    else:
+                        self.write_targets[name] = (binding, binding.read(changes))
+                else:
+                    write_rejected = in_scope
+                    if command is None:
+                        LOG.warning("%s 写入失败：%s", self.display_name, exc)
+            else:
+                write_ms = (time.monotonic() - request_started) * 1000
                 if self.spec.kind == "paired_switch":
                     self.last_command_on = changes[self.spec.properties["command"]] == self.spec.command_values["on"]
                     self.confirmed[name] = self.last_command_on
                     self._save_command_state()
                 if self.spec.kind in ("momentary_switch", "paired_switch"):
                     LOG.info("%s：MIoT 已接收指令", self.display_name)
-            except DeviceError as exc:
-                LOG.warning("%s 写入失败：%s", self.display_name, exc)
-            else:
                 if immediate:
                     self.write_targets[name] = (binding, binding.read(changes))
             if revision != self.write_revision:
+                finish("被新指令取代")
                 return
             if self.spec.kind == "paired_switch":
                 # The status property indicates reachability, not the last remote command.
@@ -369,12 +457,24 @@ class MiotAccessory(Accessory):
                 return
             # A HAP callback only queues a write. Use the actual readback to
             # confirm it and to undo optimistic values on failures.
-            if self.write_targets:
-                values = await self._confirm_cloud_write(revision)
+            readback_ms = 0.0
+            attempts = 0
+            last_read_error = None
+            if write_rejected:
+                # A definite failure of the current command wins over stale targets.
+                values = None
+            elif self.write_targets:
+                readback_started = time.monotonic()
+                values, attempts, last_read_error = await self._confirm_cloud_write(revision, command)
+                readback_ms = (time.monotonic() - readback_started) * 1000
             else:
+                readback_started = time.monotonic()
                 read = self.backend.read_after_write if cloud else self.backend.read
                 values = await self._read_state(read, revision=revision)
+                readback_ms = (time.monotonic() - readback_started) * 1000
+                attempts = 1
             if revision != self.write_revision:
+                finish("被新指令取代", attempts=attempts, readback_ms=readback_ms)
                 return
             affected = self.write_targets.keys() | {name}
             self.write_targets.clear()
@@ -387,6 +487,23 @@ class MiotAccessory(Accessory):
                         self._publish_immediately(changed, previous)
                     else:
                         self.characteristics[changed].set_value(previous)
+            if command is not None:
+                valid = values is not None and name not in self.missing
+                actual = self.confirmed.get(name) if valid else None
+                if valid and actual == command.target:
+                    result = "云写未确认但回读已匹配" if command.write_unconfirmed else "回读确认"
+                elif not valid:
+                    result = "失败"
+                else:
+                    result = "不一致"
+                if result == "失败":
+                    reason = last_read_error or command.write_error or "回读未获得有效状态"
+                elif command.write_unconfirmed or result == "不一致":
+                    reason = command.write_error
+                else:
+                    reason = None
+                finish(result, actual=actual if result != "失败" else None,
+                       attempts=attempts, readback_ms=readback_ms, reason=reason)
 
     async def run(self):
         loop = asyncio.get_running_loop()

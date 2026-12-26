@@ -16,6 +16,7 @@ from micloud import miutils
 
 from mi_bridge.__main__ import make_driver
 from mi_bridge.backends import Cloud, CloudDevice, DeviceError, LanDevice, Property
+from mi_bridge.errors import NetworkError, RejectedError, UnconfirmedWriteError
 from mi_bridge.config import build_device, load_config
 from vendor.mini_miio import BasemiIO, HELLO
 
@@ -181,6 +182,469 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(lamp.confirmed[name], value)
                     publish.assert_any_call(value, chars[name], immediate=True)
 
+    async def test_cloud_unconfirmed_write_uses_bounded_readback_and_logs_once(self):
+        config = load_config(ROOT / "config.mock.toml")
+        config.address = "127.0.0.1"
+        cloud = Cloud("cn", Path("unused"))
+        config.devices = [build_device({
+            "aid": 18, "name": "Hallway", "kind": "switch", "backend": "cloud",
+            "did": "secret-fixture-did", "properties": {"on": [2, 1]},
+        }, cloud)]
+        writes = []
+        priority_reads = []
+        readings = iter([False, True])
+
+        async def request(endpoint, data, *, priority=False):
+            row = data["params"][0]
+            if endpoint.endswith("/set"):
+                writes.append(row["value"])
+                return [{**row, "code": -704042011}]
+            if not priority:
+                return [{**row, "code": 0, "value": False}]
+            value = next(readings)
+            priority_reads.append(value)
+            return [{**row, "code": 0, "value": value}]
+
+        with tempfile.TemporaryDirectory() as directory:
+            config.state_dir = Path(directory)
+            driver = make_driver(config, advertise=False)
+            switch = driver.accessory.accessories[18]
+            on = switch.characteristics["On"]
+            iid = switch.iid_manager.get_iid(on)
+
+            with (patch.object(cloud, "request", side_effect=request),
+                  patch("mi_bridge.accessories.WRITE_READBACK_DELAYS", (0, 0, 0)),
+                  self.assertLogs("mi_bridge.accessories", level="INFO") as logs):
+                await switch.refresh()
+                driver.set_characteristics(
+                    {"characteristics": [{"aid": 18, "iid": iid, "value": True}]}, ("127.0.0.1", 43210),
+                )
+                await asyncio.gather(*switch.pending)
+            output = "\n".join(logs.output)
+            self.assertEqual(writes, [True])
+            self.assertEqual(priority_reads, [False, True])
+            self.assertIs(on.value, True)
+            self.assertIs(switch.confirmed["On"], True)
+            self.assertIn("控制 接收时间=", output)
+            self.assertIn("序号=1 属性=On 目标=True（开） 结果=云写未确认但回读已匹配", output)
+            self.assertIn("回读次数=2", output)
+            for field in ("排队=", "写请求=", "回读=", "总计="):
+                self.assertIn(field, output)
+            self.assertIn("-704042011", output)
+            self.assertNotIn("secret-fixture-did", output)
+            self.assertNotIn("Siri", output)
+
+    async def test_cloud_timeout_write_reads_back_once_for_lamp_brightness(self):
+        config = load_config(ROOT / "config.mock.toml")
+        config.address = "127.0.0.1"
+        cloud = Cloud("cn", Path("unused"))
+        config.devices = [build_device({
+            "aid": 18, "name": "Lamp", "kind": "light", "backend": "cloud", "did": "secret-lamp-did",
+            "properties": {"on": [2, 1], "brightness": [2, 2], "color_temperature": [2, 3]},
+        }, cloud)]
+        writes = []
+        priority_reads = []
+
+        async def request(endpoint, data, *, priority=False):
+            if endpoint.endswith("/set"):
+                writes.append(data["params"][0]["value"])
+                raise NetworkError("米家云连接失败或超时")
+            if priority:
+                priority_reads.append(True)
+            values = {1: True, 2: 70 if priority else 55, 3: 3000}
+            return [
+                {**row, "code": 0, "value": values[row["piid"]]} for row in data["params"]
+            ]
+
+        with tempfile.TemporaryDirectory() as directory:
+            config.state_dir = Path(directory)
+            driver = make_driver(config, advertise=False)
+            lamp = driver.accessory.accessories[18]
+            brightness = lamp.characteristics["Brightness"]
+            iid = lamp.iid_manager.get_iid(brightness)
+
+            with (patch.object(cloud, "request", side_effect=request),
+                  patch("mi_bridge.accessories.WRITE_READBACK_DELAYS", (0, 0, 0)),
+                  self.assertLogs("mi_bridge.accessories", level="INFO") as logs):
+                await lamp.refresh()
+                driver.set_characteristics(
+                    {"characteristics": [{"aid": 18, "iid": iid, "value": 70}]}, ("127.0.0.1", 43210),
+                )
+                await asyncio.gather(*lamp.pending)
+            output = "\n".join(logs.output)
+            self.assertEqual(writes, [70])
+            self.assertEqual(len(priority_reads), 1)
+            self.assertEqual(lamp.confirmed["Brightness"], 70)
+            self.assertEqual(brightness.value, 70)
+            self.assertIn("属性=Brightness 目标=70 结果=云写未确认但回读已匹配", output)
+            self.assertIn("米家云连接失败或超时", output)
+            self.assertIn("回读次数=1", output)
+            self.assertNotIn("secret-lamp-did", output)
+
+    async def test_cloud_unconfirmed_write_reports_actual_when_readback_never_matches(self):
+        config = load_config(ROOT / "config.mock.toml")
+        config.address = "127.0.0.1"
+        cloud = Cloud("cn", Path("unused"))
+        config.devices = [build_device({
+            "aid": 18, "name": "Switch", "kind": "switch", "backend": "cloud",
+            "did": "fixture", "properties": {"on": [2, 1]},
+        }, cloud)]
+        writes = []
+        priority_reads = []
+
+        async def request(endpoint, data, *, priority=False):
+            row = data["params"][0]
+            if endpoint.endswith("/set"):
+                writes.append(row["value"])
+                return [{**row, "code": -704042011}]
+            if priority:
+                priority_reads.append(priority)
+            return [{**row, "code": 0, "value": False}]
+
+        with tempfile.TemporaryDirectory() as directory:
+            config.state_dir = Path(directory)
+            driver = make_driver(config, advertise=False)
+            switch = driver.accessory.accessories[18]
+            on = switch.characteristics["On"]
+            iid = switch.iid_manager.get_iid(on)
+
+            with (patch.object(cloud, "request", side_effect=request),
+                  patch.object(switch, "publish") as publish,
+                  patch("mi_bridge.accessories.WRITE_READBACK_DELAYS", (0, 0, 0)),
+                  self.assertLogs("mi_bridge.accessories", level="INFO") as logs):
+                await switch.refresh()
+                driver.set_characteristics(
+                    {"characteristics": [{"aid": 18, "iid": iid, "value": True}]}, ("127.0.0.1", 43210),
+                )
+                await asyncio.gather(*switch.pending)
+                publish.assert_called_with(False, on, immediate=True)
+            output = "\n".join(logs.output)
+            self.assertEqual(writes, [True])
+            self.assertEqual(priority_reads, [True, True, True])
+            self.assertIs(on.value, False)
+            self.assertIs(switch.confirmed["On"], False)
+            self.assertIn("属性=On 目标=True（开） 结果=不一致 实际=False（关）", output)
+            self.assertIn("回读次数=3", output)
+            self.assertNotIn("Siri", output)
+
+    async def test_cloud_unconfirmed_write_preempted_by_newer_command(self):
+        config = load_config(ROOT / "config.mock.toml")
+        config.address = "127.0.0.1"
+        cloud = Cloud("cn", Path("unused"))
+        config.devices = [build_device({
+            "aid": 18, "name": "Switch", "kind": "switch", "backend": "cloud",
+            "did": "fixture", "properties": {"on": [2, 1]},
+        }, cloud)]
+        writes = []
+        first_readback = asyncio.Event()
+
+        async def request(endpoint, data, *, priority=False):
+            row = data["params"][0]
+            if endpoint.endswith("/set"):
+                writes.append(row["value"])
+                code = -704042011 if row["value"] is True else 1
+                return [{**row, "code": code}]
+            if priority and writes == [True]:
+                first_readback.set()
+            return [{**row, "code": 0, "value": False}]
+
+        with tempfile.TemporaryDirectory() as directory:
+            config.state_dir = Path(directory)
+            driver = make_driver(config, advertise=False)
+            switch = driver.accessory.accessories[18]
+            on = switch.characteristics["On"]
+            iid = switch.iid_manager.get_iid(on)
+
+            def set_power(value):
+                driver.set_characteristics(
+                    {"characteristics": [{"aid": 18, "iid": iid, "value": value}]}, ("127.0.0.1", 43210),
+                )
+
+            with (patch.object(cloud, "request", side_effect=request),
+                  patch("mi_bridge.accessories.WRITE_READBACK_DELAYS", (0, 30)),
+                  self.assertLogs("mi_bridge.accessories", level="INFO") as logs):
+                await switch.refresh()
+                set_power(True)
+                await asyncio.wait_for(first_readback.wait(), 1)
+                set_power(False)
+                await asyncio.wait_for(asyncio.gather(*switch.pending), 1)
+            output = "\n".join(logs.output)
+            self.assertEqual(writes, [True, False])
+            self.assertIs(on.value, False)
+            self.assertIs(switch.confirmed["On"], False)
+            self.assertIn("序号=1 属性=On 目标=True（开） 结果=被新指令取代", output)
+            self.assertIn("序号=2 属性=On 目标=False（关） 结果=回读确认", output)
+
+    async def test_cloud_definite_auth_or_protocol_failure_does_not_repeat_requests(self):
+        for error, summary in (
+            (RejectedError("米家云会话已失效或权限不足，请重新扫码并检查区服"), "米家云明确拒绝请求"),
+            (RejectedError("米家云 HTTP 500", codes=(500,)), "米家云明确拒绝请求（500）"),
+        ):
+            with self.subTest(summary=summary):
+                config = load_config(ROOT / "config.mock.toml")
+                config.address = "127.0.0.1"
+                cloud = Cloud("cn", Path("unused"))
+                config.devices = [build_device({
+                    "aid": 18, "name": "Switch", "kind": "switch", "backend": "cloud",
+                    "did": "fixture", "properties": {"on": [2, 1]},
+                }, cloud)]
+                writes = 0
+                reads = 0
+
+                async def request(endpoint, data, *, priority=False):
+                    nonlocal writes, reads
+                    row = data["params"][0]
+                    if endpoint.endswith("/set"):
+                        writes += 1
+                        raise error
+                    reads += 1
+                    return [{**row, "code": 0, "value": False}]
+
+                with tempfile.TemporaryDirectory() as directory:
+                    config.state_dir = Path(directory)
+                    driver = make_driver(config, advertise=False)
+                    switch = driver.accessory.accessories[18]
+                    on = switch.characteristics["On"]
+                    iid = switch.iid_manager.get_iid(on)
+                    with (patch.object(cloud, "request", side_effect=request),
+                          patch("mi_bridge.accessories.WRITE_READBACK_DELAYS", (0, 0, 0)),
+                          self.assertLogs("mi_bridge.accessories", level="INFO") as logs):
+                        await switch.refresh()
+                        reads = 0
+                        driver.set_characteristics(
+                            {"characteristics": [{"aid": 18, "iid": iid, "value": True}]},
+                            ("127.0.0.1", 43210),
+                        )
+                        await asyncio.gather(*switch.pending)
+                    output = "\n".join(logs.output)
+                    self.assertEqual(writes, 1)
+                    self.assertEqual(reads, 0)
+                    self.assertIs(on.value, False)
+                    self.assertIn("结果=失败", output)
+                    self.assertIn(summary, output)
+                    self.assertIn("回读次数=0", output)
+
+    async def test_cloud_readback_auth_failure_stops_after_one_request(self):
+        config = load_config(ROOT / "config.mock.toml")
+        config.address = "127.0.0.1"
+        cloud = Cloud("cn", Path("unused"))
+        config.devices = [build_device({
+            "aid": 18, "name": "Switch", "kind": "switch", "backend": "cloud",
+            "did": "fixture", "properties": {"on": [2, 1]},
+        }, cloud)]
+        writes = 0
+        reads = 0
+
+        async def request(endpoint, data, *, priority=False):
+            nonlocal writes, reads
+            row = data["params"][0]
+            if endpoint.endswith("/set"):
+                writes += 1
+                return [{**row, "code": -704042011}]
+            reads += 1
+            if writes:
+                raise RejectedError("fake-token-in-readback 米家云会话已失效", codes=(401,))
+            return [{**row, "code": 0, "value": False}]
+
+        with tempfile.TemporaryDirectory() as directory:
+            config.state_dir = Path(directory)
+            driver = make_driver(config, advertise=False)
+            switch = driver.accessory.accessories[18]
+            on = switch.characteristics["On"]
+            iid = switch.iid_manager.get_iid(on)
+            with (patch.object(cloud, "request", side_effect=request),
+                  patch("mi_bridge.accessories.WRITE_READBACK_DELAYS", (0, 0, 0)),
+                  self.assertLogs("mi_bridge.accessories", level="INFO") as logs):
+                await switch.refresh()
+                reads = 0
+                driver.set_characteristics(
+                    {"characteristics": [{"aid": 18, "iid": iid, "value": True}]}, ("127.0.0.1", 43210),
+                )
+                await asyncio.gather(*switch.pending)
+            output = "\n".join(logs.output)
+            self.assertEqual(writes, 1)
+            self.assertEqual(reads, 1)
+            self.assertIs(on.value, False)
+            self.assertIn("结果=失败", output)
+            self.assertIn("米家云明确拒绝请求（401）", output)
+            self.assertIn("回读次数=1", output)
+            self.assertNotIn("fake-token-in-readback", output)
+
+    async def test_cloud_multi_property_logs_current_property_match(self):
+        config = load_config(ROOT / "config.mock.toml")
+        config.address = "127.0.0.1"
+        cloud = Cloud("cn", Path("unused"))
+        config.devices = [build_device({
+            "aid": 18, "name": "Lamp", "kind": "light", "backend": "cloud", "did": "fixture",
+            "properties": {"on": [2, 1], "brightness": [2, 2], "color_temperature": [2, 3]},
+        }, cloud)]
+        writes = []
+        priority_reads = 0
+
+        async def request(endpoint, data, *, priority=False):
+            nonlocal priority_reads
+            if endpoint.endswith("/set"):
+                writes.append((data["params"][0]["piid"], data["params"][0]["value"]))
+                return [{**data["params"][0], "code": 1}]
+            if priority:
+                priority_reads += 1
+            values = {1: True, 2: 55, 3: 4000 if priority else 3000}
+            return [{**row, "code": 0, "value": values[row["piid"]]} for row in data["params"]]
+
+        with tempfile.TemporaryDirectory() as directory:
+            config.state_dir = Path(directory)
+            driver = make_driver(config, advertise=False)
+            lamp = driver.accessory.accessories[18]
+            chars = lamp.characteristics
+            with (patch.object(cloud, "request", side_effect=request),
+                  patch("mi_bridge.accessories.WRITE_READBACK_DELAYS", (0, 0, 0)),
+                  self.assertLogs("mi_bridge.accessories", level="INFO") as logs):
+                await lamp.refresh()
+                driver.set_characteristics({"characteristics": [
+                    {"aid": 18, "iid": lamp.iid_manager.get_iid(chars["Brightness"]), "value": 90},
+                    {"aid": 18, "iid": lamp.iid_manager.get_iid(chars["ColorTemperature"]), "value": 250},
+                ]}, ("127.0.0.1", 43210))
+                await asyncio.gather(*lamp.pending)
+            output = "\n".join(logs.output)
+            self.assertEqual(writes, [(2, 90), (3, 4000)])
+            self.assertEqual(priority_reads, 3)
+            self.assertEqual(lamp.confirmed["Brightness"], 55)
+            self.assertEqual(lamp.confirmed["ColorTemperature"], 250)
+            self.assertIn("序号=1 属性=Brightness 目标=90 结果=被新指令取代", output)
+            self.assertIn("序号=2 属性=ColorTemperature 目标=250 结果=回读确认 实际=250", output)
+
+    async def test_cloud_multi_property_stops_when_previous_property_matches_second_read(self):
+        config = load_config(ROOT / "config.mock.toml")
+        config.address = "127.0.0.1"
+        cloud = Cloud("cn", Path("unused"))
+        config.devices = [build_device({
+            "aid": 18, "name": "Lamp", "kind": "light", "backend": "cloud", "did": "fixture",
+            "properties": {"on": [2, 1], "brightness": [2, 2], "color_temperature": [2, 3]},
+        }, cloud)]
+        priority_reads = 0
+
+        async def request(endpoint, data, *, priority=False):
+            nonlocal priority_reads
+            if endpoint.endswith("/set"):
+                return [{**data["params"][0], "code": 1}]
+            if priority:
+                priority_reads += 1
+            brightness = 90 if priority and priority_reads >= 2 else 55
+            values = {1: True, 2: brightness, 3: 4000 if priority else 3000}
+            return [{**row, "code": 0, "value": values[row["piid"]]} for row in data["params"]]
+
+        with tempfile.TemporaryDirectory() as directory:
+            config.state_dir = Path(directory)
+            driver = make_driver(config, advertise=False)
+            lamp = driver.accessory.accessories[18]
+            chars = lamp.characteristics
+            with (patch.object(cloud, "request", side_effect=request),
+                  patch("mi_bridge.accessories.WRITE_READBACK_DELAYS", (0, 0, 0)),
+                  self.assertLogs("mi_bridge.accessories", level="INFO") as logs):
+                await lamp.refresh()
+                driver.set_characteristics({"characteristics": [
+                    {"aid": 18, "iid": lamp.iid_manager.get_iid(chars["Brightness"]), "value": 90},
+                    {"aid": 18, "iid": lamp.iid_manager.get_iid(chars["ColorTemperature"]), "value": 250},
+                ]}, ("127.0.0.1", 43210))
+                await asyncio.gather(*lamp.pending)
+            output = "\n".join(logs.output)
+            self.assertEqual(priority_reads, 2)
+            self.assertEqual(lamp.confirmed["Brightness"], 90)
+            self.assertEqual(lamp.confirmed["ColorTemperature"], 250)
+            self.assertIn("序号=2 属性=ColorTemperature 目标=250 结果=回读确认 实际=250", output)
+
+    async def test_cloud_definite_failure_preempts_stale_target_readback_and_rolls_back(self):
+        config = load_config(ROOT / "config.mock.toml")
+        config.address = "127.0.0.1"
+        cloud = Cloud("cn", Path("unused"))
+        config.devices = [build_device({
+            "aid": 18, "name": "Lamp", "kind": "light", "backend": "cloud", "did": "fixture",
+            "properties": {"on": [2, 1], "brightness": [2, 2], "color_temperature": [2, 3]},
+        }, cloud)]
+        writes = []
+        priority_reads = 0
+
+        async def request(endpoint, data, *, priority=False):
+            nonlocal priority_reads
+            if endpoint.endswith("/set"):
+                row = data["params"][0]
+                writes.append((row["piid"], row["value"]))
+                if row["piid"] == 3:
+                    raise RejectedError("米家云会话已失效", codes=(403,))
+                return [{**row, "code": 1}]
+            if priority:
+                priority_reads += 1
+            values = {1: True, 2: 90, 3: 4000} if priority else {1: True, 2: 55, 3: 3000}
+            return [{**row, "code": 0, "value": values[row["piid"]]} for row in data["params"]]
+
+        with tempfile.TemporaryDirectory() as directory:
+            config.state_dir = Path(directory)
+            driver = make_driver(config, advertise=False)
+            lamp = driver.accessory.accessories[18]
+            chars = lamp.characteristics
+            with (patch.object(cloud, "request", side_effect=request),
+                  patch("mi_bridge.accessories.WRITE_READBACK_DELAYS", (0, 0, 0)),
+                  self.assertLogs("mi_bridge.accessories", level="INFO") as logs):
+                await lamp.refresh()
+                driver.set_characteristics({"characteristics": [
+                    {"aid": 18, "iid": lamp.iid_manager.get_iid(chars["Brightness"]), "value": 90},
+                    {"aid": 18, "iid": lamp.iid_manager.get_iid(chars["ColorTemperature"]), "value": 250},
+                ]}, ("127.0.0.1", 43210))
+                await asyncio.gather(*lamp.pending)
+            output = "\n".join(logs.output)
+            self.assertEqual(writes, [(2, 90), (3, 4000)])
+            self.assertEqual(priority_reads, 0)
+            self.assertEqual(lamp.confirmed["Brightness"], 55)
+            self.assertEqual(chars["Brightness"].value, 55)
+            self.assertEqual(lamp.confirmed["ColorTemperature"], 333)
+            self.assertEqual(chars["ColorTemperature"].value, 333)
+            self.assertIn("序号=2 属性=ColorTemperature 目标=250 结果=失败", output)
+            self.assertIn("米家云明确拒绝请求（403）", output)
+            self.assertIn("回读次数=0", output)
+            self.assertNotIn("结果=回读确认", output)
+
+    async def test_cloud_control_log_uses_safe_summary_with_numeric_code(self):
+        config = load_config(ROOT / "config.mock.toml")
+        config.address = "127.0.0.1"
+        cloud = Cloud("cn", Path("unused"))
+        config.devices = [build_device({
+            "aid": 18, "name": "Switch", "kind": "switch", "backend": "cloud",
+            "did": "fixture", "properties": {"on": [2, 1]},
+        }, cloud)]
+        writes = 0
+
+        async def request(endpoint, data, *, priority=False):
+            nonlocal writes
+            row = data["params"][0]
+            if endpoint.endswith("/set"):
+                writes += 1
+                raise UnconfirmedWriteError(
+                    "MIoT 写入未获确认（2.1: fake-token-secret-abc）",
+                    codes=(-704042011, "fake-non-numeric-code"),
+                )
+            return [{**row, "code": 0, "value": True if priority else False}]
+
+        with tempfile.TemporaryDirectory() as directory:
+            config.state_dir = Path(directory)
+            driver = make_driver(config, advertise=False)
+            switch = driver.accessory.accessories[18]
+            on = switch.characteristics["On"]
+            iid = switch.iid_manager.get_iid(on)
+            with (patch.object(cloud, "request", side_effect=request),
+                  patch("mi_bridge.accessories.WRITE_READBACK_DELAYS", (0, 0, 0)),
+                  self.assertLogs("mi_bridge.accessories", level="INFO") as logs):
+                await switch.refresh()
+                driver.set_characteristics(
+                    {"characteristics": [{"aid": 18, "iid": iid, "value": True}]}, ("127.0.0.1", 43210),
+                )
+                await asyncio.gather(*switch.pending)
+            output = "\n".join(logs.output)
+            self.assertEqual(writes, 1)
+            self.assertIs(switch.confirmed["On"], True)
+            self.assertIn("原因=MIoT 写入未获确认（-704042011）", output)
+            self.assertNotIn("fake-token-secret-abc", output)
+            self.assertNotIn("fake-non-numeric-code", output)
+
     async def test_paired_switch_keeps_homekit_identity_and_last_accepted_command(self):
         config = load_config(ROOT / "config.mock.toml")
         config.address = "127.0.0.1"
@@ -268,6 +732,49 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
                 await press(True)
                 write.assert_awaited_once_with({props["command"]: 11})
                 self.assertIs(characteristic.value, False)
+
+    async def test_cloud_outlet_keeps_single_readback_without_control_log(self):
+        config = load_config(ROOT / "config.mock.toml")
+        config.address = "127.0.0.1"
+        cloud = Cloud("cn", Path("unused"))
+        config.devices = [build_device({
+            "aid": 18, "name": "Outlet", "kind": "outlet", "backend": "cloud", "did": "fixture",
+            "properties": {"on": [2, 1], "electric_power": [11, 2]},
+        }, cloud)]
+        writes = 0
+        priority_reads = 0
+
+        async def request(endpoint, data, *, priority=False):
+            nonlocal writes, priority_reads
+            rows = data["params"]
+            if endpoint.endswith("/set"):
+                writes += 1
+                return [{**rows[0], "code": -704042011}]
+            if priority:
+                priority_reads += 1
+            values = {1: False, 2: 0}
+            return [{**row, "code": 0, "value": values[row["piid"]]} for row in rows]
+
+        with tempfile.TemporaryDirectory() as directory:
+            config.state_dir = Path(directory)
+            driver = make_driver(config, advertise=False)
+            outlet = driver.accessory.accessories[18]
+            on = outlet.characteristics["On"]
+            iid = outlet.iid_manager.get_iid(on)
+            with (patch.object(cloud, "request", side_effect=request),
+                  patch("mi_bridge.accessories.WRITE_READBACK_DELAYS", (0, 0, 0)),
+                  self.assertLogs("mi_bridge.accessories", level="INFO") as logs):
+                await outlet.refresh()
+                priority_reads = 0
+                driver.set_characteristics(
+                    {"characteristics": [{"aid": 18, "iid": iid, "value": True}]}, ("127.0.0.1", 43210),
+                )
+                await asyncio.gather(*outlet.pending)
+            output = "\n".join(logs.output)
+            self.assertEqual(writes, 1)
+            self.assertEqual(priority_reads, 1)
+            self.assertIs(on.value, False)
+            self.assertNotIn("控制 接收时间=", output)
 
     async def test_outlet_and_temperature_humidity_services(self):
         config = load_config(ROOT / "config.mock.toml")
